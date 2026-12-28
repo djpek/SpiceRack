@@ -11,7 +11,7 @@ author = "You"
 license = "Apache-2.0"
 description = "One sentence."   # optional
 api = 1
-permissions = ["sound"]         # optional, the person has to say yes
+permissions = ["sound"]         # optional, the person has to say yes: sound, lyrics, cover
 
 [window]
 width = 180                     # 16 to 2000
@@ -40,7 +40,7 @@ Every extension also gets spot, size and "stick to the player" settings from Spi
 for the next event. SpiceRack compares the drawing with the last one and repaints only what differs.
 Nothing is called for drawing while the music is paused or the window is out of sight.
 
-Optional events: `on_song()`, `on_play()`, `on_seek()`, `on_quiet()`, `on_setting(key)`, `on_click(x, y)`.
+Optional events: `on_song()`, `on_play()`, `on_seek()`, `on_quiet()`, `on_lyrics()`, `on_cover()`, `on_setting(key)`, `on_click(x, y)`.
 A frame is drawn after each.
 
 | Function | What it does |
@@ -50,17 +50,25 @@ A frame is drawn after each.
 | `sr.playing()`, `sr.position()` | true/false, seconds |
 | `sr.play_pause()`, `sr.next()`, `sr.previous()`, `sr.seek(seconds)` | control the player |
 | `sr.beat()` | `{count, bpm, sure, loudness}`. `count` grows by 1 each beat, with a fraction. Needs `sound` |
+| `sr.lyrics()` | state (`searching`, `ready`, `none`, `offline`), then a list of lines `{text, start, stop, words}` with `source` and `instrumental`. `words` is a list of `{text, start, stop}`, empty when only lines have times. Needs `lyrics` |
+| `sr.cover(blurred)` | the song's cover as a picture, or nil until it is there. Needs `cover` |
 | `sr.quiet()` | true while Blender or a game runs: 5 frames a second, leave out effects. A person can switch this off per extension |
 | `sr.box(x, y, w, h, color, radius)` | filled box. Colors are `#rrggbb` or `#rrggbbaa` |
-| `sr.text(text, x, y, {size, width, color, bold, align})` | one line, cut with "…" at `width` |
+| `sr.text(text, x, y, {size, width, color, bold, align, fill, fill_color})` | one line, cut with "…" at `width`. `fill` from 0 to 1 colors that much of it, for karaoke |
+| `sr.text_width(text, size, bold)` | how wide a text will be |
 | `sr.load(file, {frames, green})` | a picture from the folder (`frames` side by side), or a video or GIF picked in a `file` setting |
 | `sr.picture_size(picture)` | frames, width, height. 0 frames while a video is being prepared |
-| `sr.picture(picture, x, y, w, h, {frame, alpha})` | draws one frame, counted from 0 |
+| `sr.picture(picture, x, y, w, h, {frame, alpha, radius})` | draws one frame, counted from 0 |
 | `sr.setting(key)` | the current value of a setting |
 | `sr.save_value(key, value)`, `sr.load_value(key)` | keeps small values between runs |
 
 ## Limits
 
-Each call gets 10 ms of processor time (300 ms at start) and each extension 16 MB for its script. Over the limit,
+Each call gets 10 ms of processor time, plus up to 100 ms saved up from calls that needed less (300 ms at start), and each extension 16 MB for its script. Over the limit,
 or on any error, the extension is switched off and the reason is shown in the window. The others keep running.
-There is no access to the internet, files or programs.
+There is no access to the internet, files or programs beyond the permissions above.
+
+## Trying it out
+
+`spicerack try extensions/cat out.png title="Song" artist="Artist" length=200 at=30 seconds=8` runs an extension against a
+pretend player without a screen, prints its cost and saves four moments side by side. `set.KEY=VALUE` changes a setting.

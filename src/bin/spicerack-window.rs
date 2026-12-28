@@ -41,6 +41,8 @@ struct Row {
 fn explain(p: &str) -> &str {
     match p {
         "sound" => "listen to the player's own sound to find the beat. Nothing is recorded.",
+        "lyrics" => "look up lyrics at lrclib.net. It sends the song's title and artist.",
+        "cover" => "download the song's cover picture from the address the player gives.",
         other => other,
     }
 }

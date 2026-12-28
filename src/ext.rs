@@ -10,11 +10,13 @@ use std::time::{Duration, SystemTime};
 
 /// Processor time one call into a script may take.
 const FRAME_LIMIT: Duration = Duration::from_millis(10);
+/// Time not used is saved up to this much, for the rare call that loads fonts or a new song.
+const SAVED_LIMIT: Duration = Duration::from_millis(100);
 const START_LIMIT: Duration = Duration::from_millis(300);
 const MEMORY_LIMIT: usize = 16 << 20;
 const MAX_ITEMS: usize = 1000;
 const MAX_TEXT: usize = 4000;
-pub const PERMISSIONS: [&str; 1] = ["sound"];
+pub const PERMISSIONS: [&str; 3] = ["sound", "lyrics", "cover"];
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
@@ -119,8 +121,9 @@ impl Rect {
 #[derive(Clone, PartialEq, Debug)]
 pub enum What {
     Box { radius: f64 },
-    Text { text: String, size: f64, bold: bool, align: u8 },
-    Picture { id: usize, frame: usize },
+    /// `fill` is how much of it, from the left, has the second color.
+    Text { text: String, size: f64, bold: bool, align: u8, fill: f64, fill_color: [f64; 4] },
+    Picture { id: usize, frame: usize, version: u32, radius: f64 },
 }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Item {
@@ -162,6 +165,9 @@ pub struct World {
     pub sure: f64,
     pub loudness: f64,
     pub quiet: bool,
+    pub lyrics: Option<Rc<crate::online::Lyrics>>,
+    pub lyrics_state: &'static str,
+    pub cover: Option<Rc<crate::online::Cover>>,
 }
 
 struct Inner {
@@ -173,6 +179,10 @@ struct Inner {
     asks: RefCell<Vec<Ask>>,
     pictures: RefCell<Pictures>,
     deadline: Cell<Duration>,
+    spare: Cell<Duration>,
+    /// The cover already handed to the pictures, by address, with its places.
+    cover: Cell<(usize, usize, usize)>,
+    ruler: pango::Layout,
 }
 
 /// Things a script asks the host to do.
@@ -185,6 +195,12 @@ pub enum Ask {
 pub struct Script {
     lua: Lua,
     inner: Rc<Inner>,
+}
+
+pub fn font(size: f64, bold: bool) -> pango::FontDescription {
+    let mut f = pango::FontDescription::from_string(if bold { "Sans Bold" } else { "Sans" });
+    f.set_absolute_size(size * pango::SCALE as f64);
+    f
 }
 
 pub fn cpu_time() -> Duration {
@@ -223,6 +239,9 @@ impl Script {
             asks: Default::default(),
             pictures: RefCell::new(Pictures::new(dir.to_path_buf(), cache)),
             deadline: Cell::new(Duration::ZERO),
+            spare: Cell::new(SAVED_LIMIT),
+            cover: Default::default(),
+            ruler: pango::Layout::new(&pangocairo::prelude::FontMapExt::create_context(&pangocairo::FontMap::default())),
         });
         let s = Script { lua: Lua::new(), inner };
         s.setup(m, &code).map_err(|e| e.to_string())?;
@@ -272,6 +291,58 @@ impl Script {
             t.set("sure", w.sure)?;
             t.set("loudness", w.loudness)?;
             Ok(t)
+        });
+
+        let allowed = |p: &str| m.permissions.iter().any(|x| x == p);
+        let (lyrics, cover) = (allowed("lyrics"), allowed("cover"));
+        // state, then the lines when it is "ready"
+        add!("lyrics", |lua, w, (): ()| {
+            if !lyrics {
+                return Err(mlua::Error::runtime("sr.lyrics needs permissions = [\"lyrics\"]"));
+            }
+            let w = w.world.borrow();
+            let Some(l) = &w.lyrics else { return Ok((w.lyrics_state, None)) };
+            let t = lua.create_table()?;
+            t.set("source", l.source.as_str())?;
+            t.set("instrumental", l.instrumental)?;
+            for l in &l.lines {
+                let line = lua.create_table()?;
+                line.set("text", l.text.as_str())?;
+                line.set("start", l.start)?;
+                line.set("stop", l.stop)?;
+                let words = lua.create_table()?;
+                for x in &l.words {
+                    let word = lua.create_table()?;
+                    word.set("text", x.text.as_str())?;
+                    word.set("start", x.start)?;
+                    word.set("stop", x.stop)?;
+                    words.push(word)?;
+                }
+                line.set("words", words)?;
+                t.push(line)?;
+            }
+            Ok((w.lyrics_state, Some(t)))
+        });
+        // the song's cover as a picture, or nil until it is there
+        add!("cover", |lua, w, blurred: Option<bool>| {
+            if !cover {
+                return Err(mlua::Error::runtime("sr.cover needs permissions = [\"cover\"]"));
+            }
+            let Some(c) = w.world.borrow().cover.clone() else { return Ok(None) };
+            let mut at = w.cover.get();
+            if at.0 != Rc::as_ptr(&c) as usize {
+                let mut p = w.pictures.borrow_mut();
+                at = (Rc::as_ptr(&c) as usize, p.put("cover", &c.plain).map_err(mlua::Error::runtime)?, p.put("blurred", &c.blurred).map_err(mlua::Error::runtime)?);
+                w.cover.set(at);
+            }
+            let t = lua.create_table()?;
+            t.set("id", if blurred == Some(true) { at.2 } else { at.1 })?;
+            Ok(Some(t))
+        });
+        add!("text_width", |_l, w, (text, size, bold): (String, f64, Option<bool>)| {
+            w.ruler.set_font_description(Some(&font(size.clamp(4.0, 300.0), bold == Some(true))));
+            w.ruler.set_text(&text.chars().take(MAX_TEXT).collect::<String>());
+            Ok(w.ruler.size().0 as f64 / pango::SCALE as f64)
         });
 
         for (name, button) in [("play_pause", "PlayPause"), ("next", "Next"), ("previous", "Previous")] {
@@ -331,9 +402,11 @@ impl Script {
                 _ => 0,
             };
             let c = color(o.as_ref().map_or(Ok(None), |o| o.get::<Option<String>>("color"))?)?;
+            let fill = get("fill")?.unwrap_or(0.0).clamp(0.0, 1.0);
+            let fill_color = color(o.as_ref().map_or(Ok(None), |o| o.get::<Option<String>>("fill_color"))?)?;
             let text: String = text.chars().take(MAX_TEXT).collect();
             // one line, cut with an ellipsis at the width
-            push(&w, Item { at: Rect { x, y, w: width, h: (size * 1.5).ceil() }, color: c, what: What::Text { text, size, bold, align } })
+            push(&w, Item { at: Rect { x, y, w: width, h: (size * 1.5).ceil() }, color: c, what: What::Text { text, size, bold, align, fill, fill_color } })
         });
 
         // sr.load("cat.png", {frames = 8}) or sr.load(sr.setting("file"), {green = true})
@@ -358,7 +431,9 @@ impl Script {
             let frame = o.as_ref().map_or(Ok(None), |o| o.get::<Option<f64>>("frame"))?.unwrap_or(0.0);
             let alpha = o.as_ref().map_or(Ok(None), |o| o.get::<Option<f64>>("alpha"))?.unwrap_or(1.0).clamp(0.0, 1.0);
             let frame = (frame.max(0.0) as usize) % n;
-            push(&w, Item { at: Rect { x, y, w: bw, h }, color: [1.0, 1.0, 1.0, alpha], what: What::Picture { id, frame } })
+            let radius = o.as_ref().map_or(Ok(None), |o| o.get::<Option<f64>>("radius"))?.unwrap_or(0.0);
+            let version = w.pictures.borrow().version(id);
+            push(&w, Item { at: Rect { x, y, w: bw, h }, color: [1.0, 1.0, 1.0, alpha], what: What::Picture { id, frame, version, radius } })
         });
 
         sr.set_readonly(true);
@@ -371,8 +446,10 @@ impl Script {
     }
 
     fn limited<R>(&self, limit: Duration, f: impl FnOnce() -> mlua::Result<R>) -> mlua::Result<R> {
-        self.inner.deadline.set(cpu_time() + limit);
+        let (began, spare) = (cpu_time(), self.inner.spare.get());
+        self.inner.deadline.set(began + limit + spare);
         let r = f();
+        self.inner.spare.set((spare + limit).saturating_sub(cpu_time() - began).min(SAVED_LIMIT));
         self.inner.items.borrow_mut().shrink_to(MAX_ITEMS);
         r
     }

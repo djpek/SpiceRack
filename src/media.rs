@@ -15,6 +15,8 @@ struct Picture {
     /// Frames drawn at the size they are shown, so scaling happens once.
     scaled: HashMap<(usize, i32, i32), ImageSurface>,
     waiting: Option<Receiver<Result<PathBuf, String>>>,
+    /// Goes up when the picture is replaced, so the drawing counts as changed.
+    pub version: u32,
 }
 
 pub struct Pictures {
@@ -38,7 +40,7 @@ impl Pictures {
         if self.all.len() >= 32 {
             return Err("at most 32 pictures can be loaded".into());
         }
-        let mut p = Picture { from, frames: vec![], scaled: HashMap::new(), waiting: None };
+        let mut p = Picture { from, frames: vec![], scaled: HashMap::new(), waiting: None, version: 0 };
         if picked {
             let (tx, rx) = channel();
             let (file, cache) = (PathBuf::from(file), self.cache.clone());
@@ -62,6 +64,25 @@ impl Pictures {
         }
         self.all.push(p);
         Ok(self.all.len() - 1)
+    }
+
+    /// Puts a picture made by the host, such as the cover, in the place kept under this name.
+    pub fn put(&mut self, name: &str, (px, w, h): &(Vec<u8>, usize, usize)) -> Result<usize, String> {
+        let s = surface(px, *w, *h)?;
+        let from = (format!(":{name}"), 0, false);
+        let i = self.all.iter().position(|p| p.from == from).unwrap_or(self.all.len());
+        if i == self.all.len() {
+            self.all.push(Picture { from, frames: vec![], scaled: HashMap::new(), waiting: None, version: 0 });
+        }
+        let p = &mut self.all[i];
+        p.frames = vec![s];
+        p.scaled.clear();
+        p.version += 1;
+        Ok(i)
+    }
+
+    pub fn version(&self, id: usize) -> u32 {
+        self.all.get(id).map_or(0, |p| p.version)
     }
 
     pub fn size(&self, id: usize) -> (usize, i32, i32) {

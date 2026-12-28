@@ -1,0 +1,38 @@
+name = "Lyrics"
+author = "Dj vrYT"
+license = "Apache-2.0"
+description = "Karaoke lyrics over the blurred cover."
+api = 1
+permissions = ["lyrics", "cover"]
+
+[window]
+width = 460
+height = 836
+fps = 30
+anchor = "bottom-right"
+x = -9
+y = -96
+
+[[setting]]
+key = "size"
+label = "Letter size"
+kind = "number"
+default = 30
+min = 14
+max = 60
+step = 1
+
+[[setting]]
+key = "offset"
+label = "Lyrics earlier (+) or later (-), milliseconds"
+kind = "number"
+default = 0
+min = -5000
+max = 5000
+step = 50
+
+[[setting]]
+key = "header"
+label = "Show the song and its cover on top"
+kind = "toggle"
+default = true

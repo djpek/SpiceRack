@@ -110,17 +110,64 @@ impl Desktop {
     }
 }
 
+/// A drawing that repaints only what changed.
+pub struct Canvas {
+    pub surface: ImageSurface,
+    drawn: Vec<Item>,
+    fresh: bool,
+}
+
+impl Canvas {
+    pub fn new(surface: ImageSurface) -> Self {
+        Canvas { surface, drawn: vec![], fresh: true }
+    }
+
+    /// Gives the areas that were repainted.
+    pub fn paint(&mut self, items: Vec<Item>, scale: f64, pics: &mut Pictures) -> Res<Vec<Px>> {
+        let size = (self.surface.width(), self.surface.height());
+        let all = Rect { x: 0.0, y: 0.0, w: size.0 as f64 / scale, h: size.1 as f64 / scale };
+        let areas = if self.fresh { vec![all] } else { damage(&self.drawn, &items) };
+        self.fresh = false;
+        let cr = Context::new(&self.surface)?;
+        let mut done = vec![];
+        for r in areas {
+            let x = ((r.x * scale).floor() as i32 - 1).max(0);
+            let y = ((r.y * scale).floor() as i32 - 1).max(0);
+            let w = ((((r.x + r.w) * scale).ceil() as i32).saturating_add(1)).min(size.0) - x;
+            let h = ((((r.y + r.h) * scale).ceil() as i32).saturating_add(1)).min(size.1) - y;
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            cr.save()?;
+            cr.rectangle(x as f64, y as f64, w as f64, h as f64);
+            cr.clip();
+            cr.set_operator(Operator::Clear);
+            cr.paint()?;
+            cr.set_operator(Operator::Over);
+            cr.scale(scale, scale);
+            let area = Rect { x: x as f64 / scale, y: y as f64 / scale, w: w as f64 / scale, h: h as f64 / scale };
+            for it in items.iter().filter(|i| i.at.touches(area)) {
+                draw(&cr, it, scale, pics)?;
+            }
+            cr.restore()?;
+            done.push((x, y, w, h));
+        }
+        drop(cr);
+        self.surface.flush();
+        self.drawn = items;
+        Ok(done)
+    }
+}
+
 pub struct Overlay {
     pub win: Window,
     gc: Gcontext,
     seg: shm::Seg,
     memory: *mut libc::c_void,
-    surface: ImageSurface,
+    canvas: Canvas,
     pub size: (i32, i32),
     pub at: Option<(i32, i32)>,
     pub shown: bool,
-    drawn: Vec<Item>,
-    fresh: bool,
 }
 
 impl Overlay {
@@ -174,7 +221,7 @@ impl Overlay {
         };
         // shmat gives zeroed memory that lives until Drop, after the surface is finished
         let surface = unsafe { ImageSurface::create_for_data_unsafe(memory as *mut u8, Format::ARgb32, w, h, stride)? };
-        Ok(Overlay { win, gc, seg, memory, surface, size, at: None, shown: false, drawn: vec![], fresh: true })
+        Ok(Overlay { win, gc, seg, memory, canvas: Canvas::new(surface), size, at: None, shown: false })
     }
 
     pub fn move_to(&mut self, d: &Desktop, at: (i32, i32)) -> Res<()> {
@@ -200,7 +247,7 @@ impl Overlay {
             self.shown = on;
             if on {
                 d.conn.map_window(self.win)?;
-                self.fresh = true;
+                self.canvas.fresh = true;
             } else {
                 d.conn.unmap_window(self.win)?;
             }
@@ -218,45 +265,12 @@ impl Overlay {
         Ok(())
     }
 
-    /// Draws what changed since last time. Gives the number of pixels touched.
-    pub fn paint(&mut self, d: &Desktop, items: Vec<Item>, scale: f64, pics: &mut Pictures, force: bool) -> Res<i64> {
-        let all = Rect { x: 0.0, y: 0.0, w: self.size.0 as f64 / scale, h: self.size.1 as f64 / scale };
-        let areas = if self.fresh || force { vec![all] } else { damage(&self.drawn, &items) };
-        self.fresh = false;
-        let mut pixels = 0;
+    pub fn paint(&mut self, d: &Desktop, items: Vec<Item>, scale: f64, pics: &mut Pictures) -> Res<()> {
         // shortcut: the X server may still be reading the last frame, fine at 30 fps, wait for its reply if tearing shows
-        let cr = Context::new(&self.surface)?;
-        let mut send = vec![];
-        for r in areas {
-            let x = ((r.x * scale).floor() as i32 - 1).max(0);
-            let y = ((r.y * scale).floor() as i32 - 1).max(0);
-            let w = ((((r.x + r.w) * scale).ceil() as i32).saturating_add(1)).min(self.size.0) - x;
-            let h = ((((r.y + r.h) * scale).ceil() as i32).saturating_add(1)).min(self.size.1) - y;
-            if w <= 0 || h <= 0 {
-                continue;
-            }
-            cr.save()?;
-            cr.rectangle(x as f64, y as f64, w as f64, h as f64);
-            cr.clip();
-            cr.set_operator(Operator::Clear);
-            cr.paint()?;
-            cr.set_operator(Operator::Over);
-            cr.scale(scale, scale);
-            let area = Rect { x: x as f64 / scale, y: y as f64 / scale, w: w as f64 / scale, h: h as f64 / scale };
-            for it in items.iter().filter(|i| i.at.touches(area)) {
-                draw(&cr, it, scale, pics)?;
-            }
-            cr.restore()?;
-            pixels += w as i64 * h as i64;
-            send.push((x, y, w, h));
+        for area in self.canvas.paint(items, scale, pics)? {
+            self.send(d, area)?;
         }
-        drop(cr);
-        self.surface.flush();
-        for s in send {
-            self.send(d, s)?;
-        }
-        self.drawn = items;
-        Ok(pixels)
+        Ok(())
     }
 
     pub fn close(self, d: &Desktop) {
@@ -268,9 +282,20 @@ impl Overlay {
 
 impl Drop for Overlay {
     fn drop(&mut self) {
-        self.surface.finish();
+        self.canvas.surface.finish();
         unsafe { libc::shmdt(self.memory) };
     }
+}
+
+fn round(cr: &Context, Rect { x, y, w, h }: Rect, radius: f64) {
+    let q = radius.clamp(0.0, w.min(h).max(0.0) / 2.0);
+    let turn = std::f64::consts::FRAC_PI_2;
+    cr.new_path();
+    cr.arc(x + w - q, y + q, q, -turn, 0.0);
+    cr.arc(x + w - q, y + h - q, q, 0.0, turn);
+    cr.arc(x + q, y + h - q, q, turn, 2.0 * turn);
+    cr.arc(x + q, y + q, q, 2.0 * turn, 3.0 * turn);
+    cr.close_path();
 }
 
 fn draw(cr: &Context, it: &Item, scale: f64, pics: &mut Pictures) -> Result<(), cairo::Error> {
@@ -279,22 +304,13 @@ fn draw(cr: &Context, it: &Item, scale: f64, pics: &mut Pictures) -> Result<(), 
     cr.save()?;
     match &it.what {
         What::Box { radius } => {
-            let q = radius.clamp(0.0, w.min(h).max(0.0) / 2.0);
-            let turn = std::f64::consts::FRAC_PI_2;
-            cr.new_path();
-            cr.arc(x + w - q, y + q, q, -turn, 0.0);
-            cr.arc(x + w - q, y + h - q, q, 0.0, turn);
-            cr.arc(x + q, y + h - q, q, turn, 2.0 * turn);
-            cr.arc(x + q, y + q, q, 2.0 * turn, 3.0 * turn);
-            cr.close_path();
+            round(cr, it.at, *radius);
             cr.set_source_rgba(r, g, b, a);
             cr.fill()?;
         }
-        What::Text { text, size, bold, align } => {
+        What::Text { text, size, bold, align, fill, fill_color } => {
             let l = pangocairo::functions::create_layout(cr);
-            let mut font = pango::FontDescription::from_string(if *bold { "Sans Bold" } else { "Sans" });
-            font.set_absolute_size(size * pango::SCALE as f64);
-            l.set_font_description(Some(&font));
+            l.set_font_description(Some(&crate::ext::font(*size, *bold)));
             l.set_width((w * pango::SCALE as f64) as i32);
             l.set_ellipsize(pango::EllipsizeMode::End);
             l.set_single_paragraph_mode(true);
@@ -303,8 +319,21 @@ fn draw(cr: &Context, it: &Item, scale: f64, pics: &mut Pictures) -> Result<(), 
             cr.move_to(x, y);
             cr.set_source_rgba(r, g, b, a);
             pangocairo::functions::show_layout(cr, &l);
+            if *fill > 0.0 {
+                let ink = l.pixel_extents().1;
+                cr.rectangle(x + ink.x() as f64, y, ink.width() as f64 * fill, h);
+                cr.clip();
+                let [r, g, b, a] = *fill_color;
+                cr.move_to(x, y);
+                cr.set_source_rgba(r, g, b, a);
+                pangocairo::functions::show_layout(cr, &l);
+            }
         }
-        What::Picture { id, frame } => {
+        What::Picture { id, frame, radius, .. } => {
+            if *radius > 0.0 {
+                round(cr, it.at, *radius);
+                cr.clip();
+            }
             // drawn in screen pixels, so a scaled frame is copied and not scaled again
             let (px, py) = ((x * scale).round(), (y * scale).round());
             cr.identity_matrix();

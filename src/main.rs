@@ -3,6 +3,8 @@ mod audio;
 mod ext;
 mod media;
 mod mpris;
+mod online;
+mod tryout;
 mod window;
 
 use dbus::blocking::LocalConnection;
@@ -77,6 +79,8 @@ struct Host {
     tap: audio::Tap,
     exts: Vec<Extension>,
     quiet: Option<String>,
+    lyrics: online::Lookup<online::Lyrics>,
+    cover: online::Lookup<online::Cover>,
     usage: (Instant, u64, f64),
 }
 
@@ -221,7 +225,39 @@ impl Host {
             w.playing = p.clock.playing;
             w.position = p.clock.at(now);
         }
+        w.lyrics = self.lyrics.found.clone();
+        w.lyrics_state = self.lyrics.state;
+        w.cover = self.cover.found.clone();
         w
+    }
+
+    /// Whether a running extension on show may use this.
+    fn uses(&self, permission: &str) -> bool {
+        self.exts.iter().any(|e| e.in_sight && e.script.is_some() && e.manifest.as_ref().is_ok_and(|m| m.permissions.iter().any(|p| p == permission)))
+    }
+
+    /// Looks up lyrics and cover for the song when somebody wants them.
+    fn look_up(&mut self) {
+        if let Some(song) = self.player.as_ref().map(|p| p.song.clone()).filter(|s| !s.title.is_empty()) {
+            let cache = home("XDG_CACHE_HOME", ".cache");
+            // length can arrive a moment after the title
+            if self.uses("lyrics") && song.length > 0.0 {
+                let (s, c) = (song.clone(), cache.clone());
+                if self.lyrics.want(&format!("{}|{}|{}", song.id, song.title, song.length), move || online::lyrics(&s, &c)) {
+                    self.announce("on_lyrics");
+                }
+            }
+            if self.uses("cover") && !song.cover.is_empty() {
+                let url = song.cover.clone();
+                self.cover.want(&song.cover, move || online::cover(&url, &cache));
+            }
+        }
+        if self.lyrics.collect() {
+            self.announce("on_lyrics");
+        }
+        if self.cover.collect() {
+            self.announce("on_cover");
+        }
     }
 
     /// Tells every script about something and has it draw again.
@@ -263,7 +299,7 @@ impl Host {
             let playing = world.playing;
             s.set_world(world);
             let r = s.frame().and_then(|(items, next)| {
-                o.paint(&self.desk, items, scale, &mut s.pictures(), false).map_err(|e| e.to_string())?;
+                o.paint(&self.desk, items, scale, &mut s.pictures()).map_err(|e| e.to_string())?;
                 Ok(next)
             });
             e.spent += ext::cpu_time() - began;
@@ -401,7 +437,7 @@ impl Host {
             json!({"name": p.name, "title": p.song.title, "artist": p.song.artist, "playing": p.clock.playing, "position": p.clock.at(now), "reported": p.clock.trusted})
         });
         let b = &self.tap.beat;
-        json!({"player": player, "quiet": self.quiet, "cpu": self.usage.2, "memory": resident(std::process::id()) + self.tap.pid().map_or(0.0, resident),
+        json!({"player": player, "quiet": self.quiet, "lyrics": {"state": self.lyrics.state, "lines": self.lyrics.found.as_ref().map_or(0, |l| l.lines.len()), "word_timed": self.lyrics.found.as_ref().is_some_and(|l| l.lines.iter().any(|l| l.words.len() > 1))}, "cpu": self.usage.2, "memory": resident(std::process::id()) + self.tap.pid().map_or(0.0, resident),
             "beat": {"bpm": b.bpm(), "sure": b.sure, "count": b.count(now), "loudness": b.loudness}, "extensions": exts})
         .to_string()
     }
@@ -522,6 +558,16 @@ fn join_tray(bus: &LocalConnection) {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "try") {
+        match tryout::run(&args[1..]) {
+            Ok(()) => return,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Err(e) = run() {
         eprintln!("SpiceRack stopped: {e}");
         std::process::exit(1);
@@ -581,7 +627,7 @@ fn run() -> Res<()> {
         Err(_) => json!({}),
     };
     let now = Instant::now();
-    let mut h = Host { player: mpris::refresh(&bus, None), bus, desk: Desktop::open()?, shared, config, config_dirty: false, window: None, tap: audio::Tap::new(), exts: vec![], quiet: heavy_program(), usage: (now, 0, 0.0) };
+    let mut h = Host { player: mpris::refresh(&bus, None), bus, desk: Desktop::open()?, shared, config, config_dirty: false, window: None, tap: audio::Tap::new(), exts: vec![], quiet: heavy_program(), lyrics: online::Lookup::new(), cover: online::Lookup::new(), usage: (now, 0, 0.0) };
     let (mut tick, mut slow, mut recheck) = (now, now, None::<Instant>);
     let mut look = true;
 
@@ -719,7 +765,8 @@ fn run() -> Res<()> {
             h.window = h.player.as_ref().and_then(|p| h.desk.player_window(&p.name, p.pid));
             h.arrange();
         }
-        let wants_sound = h.exts.iter().any(|e| e.in_sight && e.script.is_some() && e.manifest.as_ref().is_ok_and(|m| m.permissions.iter().any(|p| p == "sound")));
+        h.look_up();
+        let wants_sound = h.uses("sound");
         let who = h.player.as_ref().filter(|p| wants_sound && p.clock.playing).map(|p| (p.name.clone(), p.pid));
         h.tap.tend(who.as_ref().map(|(n, p)| (n.as_str(), *p)));
 
@@ -729,7 +776,7 @@ fn run() -> Res<()> {
         h.desk.conn.flush()?;
 
         // 6. sleep until something happens
-        let busy = h.tap.connecting() || h.exts.iter().any(|e| e.script.as_ref().is_some_and(|s| s.pictures().waiting()));
+        let busy = h.tap.connecting() || h.lyrics.waiting() || h.cover.waiting() || h.exts.iter().any(|e| e.script.as_ref().is_some_and(|s| s.pictures().waiting()));
         let mut until = if busy { tick.min(now + Duration::from_millis(100)) } else { tick };
         until = h.exts.iter().filter(|e| e.in_sight).filter_map(|e| e.next).chain(recheck).fold(until, Instant::min);
         let ms = until.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32;

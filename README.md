@@ -1,6 +1,6 @@
 # SpiceRack
 
-> **Early version.** The host and the pet extension work on one Linux Mint PC with Spotify. Lyrics, the extension maker
+> **Early version.** The host, the pet and the lyrics work on one Linux Mint PC with Spotify. The extension maker
 > and translation are not there yet.
 
 Light extensions for any Linux music player that supports MPRIS, drawn next to the player and not inside it.
