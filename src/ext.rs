@@ -237,10 +237,10 @@ fn to_lua(lua: &Lua, v: &Json) -> mlua::Result<Value> {
 }
 
 impl Script {
-    pub fn load(dir: &Path, m: &Manifest, settings: Map<String, Json>, saved: Map<String, Json>, cache: PathBuf) -> Result<Script, String> {
+    pub fn load(dir: &Path, m: &Manifest, settings: Map<String, Json>, saved: Map<String, Json>, cache: PathBuf, world: World) -> Result<Script, String> {
         let code = std::fs::read_to_string(dir.join("main.luau")).map_err(|e| format!("main.luau: {e}"))?;
         let inner = Rc::new(Inner {
-            world: Default::default(),
+            world: RefCell::new(world), // known from the first line on, no event repeats what already happened
             items: Default::default(),
             settings: RefCell::new(settings),
             saved: RefCell::new(saved),
@@ -527,7 +527,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("extension.toml"), "name='t'\nauthor='a'\nlicense='MIT'\napi=1\n[window]\nwidth=100\nheight=100").unwrap();
         std::fs::write(dir.join("main.luau"), code).unwrap();
-        let s = Script::load(&dir, &Manifest::read(&dir)?, Map::new(), Map::new(), dir.clone());
+        let s = Script::load(&dir, &Manifest::read(&dir)?, Map::new(), Map::new(), dir.clone(), World { position: 7.0, ..World::default() });
         std::fs::remove_dir_all(&dir).unwrap();
         s
     }
@@ -537,6 +537,12 @@ mod tests {
         let s = run("function on_frame() sr.box(1, 2, 3, 4, '#ff0000') return 0.5 end").unwrap();
         let (items, next) = s.frame().unwrap();
         assert_eq!((items.len(), items[0].color, next), (1, [1.0, 0.0, 0.0, 1.0], Some(0.5)));
+    }
+
+    #[test]
+    fn a_script_knows_the_song_while_it_starts() {
+        let s = run("local at = sr.position() function on_frame() return at end").unwrap();
+        assert_eq!(s.frame().unwrap().1, Some(7.0));
     }
 
     #[test]

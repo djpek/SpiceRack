@@ -61,6 +61,8 @@ struct Extension {
     /// Set while it fills a screen: whether that is the main one.
     full: Option<bool>,
     was_full: bool,
+    /// The size it is drawn at, 1 for as written.
+    scale: f64,
     /// Why it was switched off, if it was.
     error: Option<String>,
     next: Option<Instant>,
@@ -142,7 +144,7 @@ impl Host {
                 None => {
                     let id = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
                     let manifest = Manifest::read(&dir);
-                    self.exts.push(Extension { id, dir, manifest, stamp, script: None, overlay: None, parent: None, full: None, was_full: false, error: None, next: None, last: None, in_sight: false, spent: Duration::ZERO, frames: 0, cost: (0.0, 0) });
+                    self.exts.push(Extension { id, dir, manifest, stamp, script: None, overlay: None, parent: None, full: None, was_full: false, scale: 1.0, error: None, next: None, last: None, in_sight: false, spent: Duration::ZERO, frames: 0, cost: (0.0, 0) });
                 }
             }
         }
@@ -161,7 +163,7 @@ impl Host {
             }
             if e.script.is_none() {
                 let cache = home("XDG_CACHE_HOME", ".cache");
-                let r = Script::load(&e.dir, &m, set.clone(), self.conf(&e.id, "saved"), cache);
+                let r = Script::load(&e.dir, &m, set.clone(), self.conf(&e.id, "saved"), cache, self.world(Instant::now()));
                 let e = &mut self.exts[i];
                 match r {
                     Ok(s) => e.script = Some(s),
@@ -195,7 +197,15 @@ impl Host {
             e.in_sight = false;
             return Ok(());
         };
-        let scale = num("_scale").clamp(0.25, 4.0);
+        let mut scale = num("_scale").clamp(0.25, 4.0);
+        if full.is_some() {
+            scale = 1.0;
+        } else if stick {
+            // shrinks to fit a small player window, but stays readable
+            let room = |have: i32, off: f64, want: u32| (have as f64 - off.abs()) / want as f64;
+            scale = scale.min(room(home.2, num("_x"), m.window.width)).min(room(home.3, num("_y"), m.window.height)).max(0.25);
+        }
+        e.scale = scale;
         let size = if full.is_some() { (home.2, home.3) } else { ((m.window.width as f64 * scale).round() as i32, (m.window.height as f64 * scale).round() as i32) };
         let parent = if stick && full.is_none() { self.window } else { None };
         if e.overlay.as_ref().is_some_and(|o| o.size != size) || e.parent != parent || e.was_full != full.is_some() {
@@ -301,7 +311,7 @@ impl Host {
                 continue;
             }
             let set = self.settings(e);
-            let scale = if e.was_full { 1.0 } else { set["_scale"].as_f64().unwrap_or(1.0).clamp(0.25, 4.0) };
+            let scale = e.scale;
             let world = World { quiet: world.quiet && set["_smooth"] != true, ..world.clone() };
             let e = &mut self.exts[i];
             let (Some(s), Some(o), Ok(m)) = (&e.script, &mut e.overlay, &e.manifest) else { continue };
@@ -467,7 +477,7 @@ impl Host {
             })
             .collect();
         let player = self.player.as_ref().map(|p| {
-            json!({"name": p.name, "title": p.song.title, "artist": p.song.artist, "playing": p.clock.playing, "position": p.clock.at(now), "reported": p.clock.trusted})
+            json!({"name": p.name, "remotes": p.remotes, "title": p.song.title, "artist": p.song.artist, "playing": p.clock.playing, "position": p.clock.at(now), "reported": p.clock.trusted})
         });
         let b = &self.tap.beat;
         json!({"player": player, "quiet": self.quiet, "lyrics": {"state": self.lyrics.state, "lines": self.lyrics.found.as_ref().map_or(0, |l| l.lines.len()), "word_timed": self.lyrics.found.as_ref().is_some_and(|l| l.lines.iter().any(|l| l.words.len() > 1))}, "cpu": self.usage.2, "memory": resident(std::process::id()) + self.tap.pid().map_or(0.0, resident),
@@ -674,6 +684,7 @@ fn run() -> Res<()> {
         }
         if n.changed || !n.seeks.is_empty() {
             let before = h.player.as_ref().map(|p| (p.song.clone(), p.clock.playing, p.name.clone()));
+            let remotes = h.player.as_ref().map(|p| p.remotes.clone());
             h.player = mpris::refresh(&h.bus, h.player.take());
             if let Some(p) = &mut h.player {
                 for (who, at, when) in &n.seeks {
@@ -683,7 +694,7 @@ fn run() -> Res<()> {
                 }
             }
             let after = h.player.as_ref().map(|p| (p.song.clone(), p.clock.playing, p.name.clone()));
-            if before.as_ref().map(|b| &b.2) != after.as_ref().map(|a| &a.2) {
+            if before.as_ref().map(|b| &b.2) != after.as_ref().map(|a| &a.2) || remotes != h.player.as_ref().map(|p| p.remotes.clone()) {
                 look = true;
             }
             if before.as_ref().map(|b| &b.0) != after.as_ref().map(|a| &a.0) {
@@ -722,7 +733,7 @@ fn run() -> Res<()> {
                 }
                 Event::ButtonPress(b) if b.detail == 1 => {
                     let Some(i) = h.exts.iter().position(|x| x.overlay.as_ref().is_some_and(|o| o.win == b.event)) else { continue };
-                    let scale = if h.exts[i].was_full { 1.0 } else { h.settings(&h.exts[i])["_scale"].as_f64().unwrap_or(1.0) };
+                    let scale = h.exts[i].scale;
                     h.poke(i, "on_click", (b.event_x as f64 / scale, b.event_y as f64 / scale));
                 }
                 Event::KeyPress(k) => {
@@ -806,7 +817,11 @@ fn run() -> Res<()> {
         }
         if look {
             look = false;
-            h.window = h.player.as_ref().and_then(|p| h.desk.player_window(&p.name, p.pid));
+            // the app somebody steers the music with is the one they look at
+            h.window = h.player.as_ref().and_then(|p| {
+                let remote = p.remotes.iter().filter_map(|r| h.desk.player_window(r, 0)).find(|&w| !h.desk.hidden(w));
+                remote.or_else(|| h.desk.player_window(&p.name, p.pid))
+            });
             h.arrange();
         }
         h.look_up();

@@ -16,13 +16,15 @@ pub struct Tap {
     child: Option<Child>,
     pending: Option<Receiver<Option<Child>>>,
     last_data: Instant,
+    /// Not before this, after a player without sound.
+    retry: Instant,
     rest: Vec<u8>,
     pub beat: Beat,
 }
 
 impl Tap {
     pub fn new() -> Self {
-        Tap { child: None, pending: None, last_data: Instant::now(), rest: vec![], beat: Beat::new() }
+        Tap { child: None, pending: None, last_data: Instant::now(), retry: Instant::now(), rest: vec![], beat: Beat::new() }
     }
     pub fn fd(&self) -> Option<RawFd> {
         self.child.as_ref()?.stdout.as_ref().map(|s| s.as_raw_fd())
@@ -48,6 +50,7 @@ impl Tap {
                     self.child = c;
                     self.pending = None;
                     self.last_data = Instant::now();
+                    self.retry = Instant::now() + Duration::from_secs(3);
                     self.beat.restart();
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pending = None,
@@ -58,7 +61,7 @@ impl Tap {
         if self.child.is_some() && self.last_data.elapsed() > Duration::from_secs(3) {
             self.stop(); // the player closed its stream, find the new one
         }
-        if self.child.is_none() {
+        if self.child.is_none() && Instant::now() >= self.retry {
             let (tx, rx) = channel();
             let name = name.to_lowercase();
             std::thread::spawn(move || {
@@ -102,7 +105,9 @@ impl Drop for Tap {
 /// Asking PipeWire for a target instead could fall back to the microphone if the player vanished.
 fn connect(name: &str, pid: u32) -> Option<Child> {
     let dump = Command::new("pw-dump").stderr(Stdio::null()).output().ok()?;
-    let ports = player_ports(&serde_json::from_slice(&dump.stdout).ok()?, name, pid);
+    // when something changes meanwhile, pw-dump prints a second list after the first
+    let lists = serde_json::Deserializer::from_slice(&dump.stdout).into_iter::<Vec<serde_json::Value>>();
+    let ports = player_ports(&lists.map_while(|l| l.ok()).flatten().collect(), name, pid);
     if ports.is_empty() {
         return None;
     }

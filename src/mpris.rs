@@ -74,6 +74,8 @@ pub struct Player {
     pub owner: String,
     pub song: Song,
     pub clock: Clock,
+    /// Other apps showing the same song, such as one that only remote-controls this player.
+    pub remotes: Vec<String>,
 }
 
 fn text(m: &PropMap, k: &str) -> String {
@@ -124,11 +126,19 @@ fn is_browser(name: &str) -> bool {
     ["firefox", "chrom", "brave", "edge", "opera", "vivaldi", "plasma-browser"].iter().any(|b| name.contains(b))
 }
 
-/// Looks at every player and picks one: playing before paused, then the one already followed.
+/// Which player to follow: playing before paused, then one that knows its position, as an app that only
+/// remote-controls another reports 0, then the one already followed.
+fn rank(props: &PropMap, followed: bool) -> (bool, bool, bool) {
+    let at = props.get("Position").map_or(0.0, |v| number(&v.0));
+    (text(props, "PlaybackStatus") == "Playing", at > 0.0, followed)
+}
+
+/// Looks at every player and picks one.
 pub fn refresh(bus: &LocalConnection, old: Option<Player>) -> Option<Player> {
     let root = bus.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", TIMEOUT);
     let (names,): (Vec<String>,) = root.method_call("org.freedesktop.DBus", "ListNames", ()).ok()?;
-    let mut best: Option<((bool, bool), String, PropMap, Instant)> = None;
+    let mut best: Option<((bool, bool, bool), String, PropMap, Instant)> = None;
+    let mut titles: Vec<(String, String)> = vec![];
     for n in names {
         let Some(short) = n.strip_prefix(PREFIX) else { continue };
         if is_browser(short) {
@@ -137,12 +147,15 @@ pub fn refresh(bus: &LocalConnection, old: Option<Player>) -> Option<Player> {
         let asked = Instant::now();
         let Ok(p) = bus.with_proxy(n.as_str(), PATH, TIMEOUT).get_all(PLAYER) else { continue };
         let middle = asked + asked.elapsed() / 2;
-        let rank = (text(&p, "PlaybackStatus") == "Playing", old.as_ref().is_some_and(|o| o.name == short));
+        let rank = rank(&p, old.as_ref().is_some_and(|o| o.name == short));
+        if rank.0 {
+            titles.push((short.to_string(), song(&p).title));
+        }
         if best.as_ref().map_or(true, |b| rank > b.0) {
             best = Some((rank, short.to_string(), p, middle));
         }
     }
-    let ((playing, _), name, props, when) = best?;
+    let ((playing, ..), name, props, when) = best?;
     let song = song(&props);
     let mut pl = match old {
         Some(o) if o.name == name => o,
@@ -152,12 +165,13 @@ pub fn refresh(bus: &LocalConnection, old: Option<Player>) -> Option<Player> {
                 .unwrap_or((0,));
             let (owner,): (String,) =
                 root.method_call("org.freedesktop.DBus", "GetNameOwner", (format!("{PREFIX}{name}"),)).unwrap_or_default();
-            Player { name, pid, owner, song: Song::default(), clock: Clock::new(when) }
+            Player { name, pid, owner, song: Song::default(), clock: Clock::new(when), remotes: vec![] }
         }
     };
     if song.id != pl.song.id || song.title != pl.song.title {
         pl.clock.set(0.0, when);
     }
+    pl.remotes = titles.into_iter().filter(|(n, t)| playing && *n != pl.name && *t == song.title && !t.is_empty()).map(|(n, _)| n).collect();
     pl.song = song;
     pl.clock.play(playing, when);
     if let Some(v) = props.get("Position") {
@@ -207,6 +221,20 @@ mod tests {
         c.set(100.0, t + s(9.0));
         c.play(true, t + s(10.0));
         assert!((c.at(t + s(11.0)) - 101.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_remote_control_is_not_the_player() {
+        let app = |status: &str, at: i64| {
+            let mut p = PropMap::new();
+            p.insert("PlaybackStatus".into(), dbus::arg::Variant(Box::new(status.to_string())));
+            p.insert("Position".into(), dbus::arg::Variant(Box::new(at)));
+            p
+        };
+        // Rustify steering Spotify says it plays, at 0
+        assert!(rank(&app("Playing", 102_807_000), false) > rank(&app("Playing", 0), true));
+        assert!(rank(&app("Playing", 0), false) > rank(&app("Paused", 5_000_000), true));
+        assert!(rank(&app("Playing", 1), true) > rank(&app("Playing", 1), false));
     }
 
     #[test]

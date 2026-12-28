@@ -182,8 +182,10 @@ local function draw_lyrics(x, top, w, bottom, size, focus)
 		i -= 1
 	end
 
-	if moving or busy then
+	if moving then
 		return 0
+	elseif busy then
+		return 0.05 -- the fill looks smooth at 20 a second
 	end
 	-- sleep until the next word or line
 	local due = if lyrics[at + 1] then lyrics[at + 1].start else math.huge

@@ -81,7 +81,7 @@ impl Desktop {
         Some(w)
     }
 
-    fn hidden(&self, w: Window) -> bool {
+    pub fn hidden(&self, w: Window) -> bool {
         let desk = self.numbers(w, self.atoms._NET_WM_DESKTOP);
         let now = self.numbers(self.root, self.atoms._NET_CURRENT_DESKTOP);
         self.numbers(w, self.atoms._NET_WM_STATE).contains(&self.atoms._NET_WM_STATE_HIDDEN)
