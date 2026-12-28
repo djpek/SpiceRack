@@ -8,7 +8,7 @@ permissions = ["sound"]
 [window]
 width = 180
 height = 180
-fps = 24
+fps = 30
 anchor = "bottom-right"
 x = -24
 y = -100

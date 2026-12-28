@@ -525,7 +525,9 @@ fn main() {
 }
 
 fn run() -> Res<()> {
-    let bus = LocalConnection::new_session()?;
+    let mut line = dbus::channel::Channel::get_private(dbus::channel::BusType::Session)?;
+    line.set_watch_enabled(true); // so the main loop can sleep on it
+    let bus = LocalConnection::from(line);
     let first = bus.request_name(NAME, false, false, true)?;
     if first != dbus::blocking::stdintf::org_freedesktop_dbus::RequestNameReply::PrimaryOwner {
         // already running: show its window

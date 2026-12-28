@@ -235,9 +235,9 @@ impl Script {
         let sr = lua.create_table()?;
         let i = &self.inner;
         macro_rules! add {
-            ($name:literal, |$lua:ident, $w:ident, $a:pat_param $(: $t:ty)?| $body:expr) => {{
+            ($name:literal, |$lua:ident, $w:ident, $a:tt : $t:ty| $body:expr) => {{
                 let $w = i.clone();
-                sr.set($name, lua.create_function(move |$lua, $a $(: $t)?| $body)?)?;
+                sr.set($name, lua.create_function(move |$lua, $a: $t| $body)?)?;
             }};
         }
         let size = (m.window.width as f64, m.window.height as f64);
