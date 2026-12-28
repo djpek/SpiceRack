@@ -1,0 +1,25 @@
+name = "Pulse"
+author = "Dj vrYT"
+license = "Apache-2.0"
+description = "A thin line that fills up with the song and beats with the music."
+api = 1
+permissions = ["sound"]
+
+[window]
+width = 600
+height = 24
+fps = 24
+anchor = "top"
+
+[[setting]]
+key = "color"
+label = "Color"
+kind = "choice"
+default = "white"
+options = ["white", "green", "pink", "blue", "orange"]
+
+[[setting]]
+key = "time"
+label = "Show the time left"
+kind = "toggle"
+default = true

@@ -73,6 +73,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     while t < seconds && frames < 100_000 {
         world.position = start + if world.playing { t } else { 0.0 };
         world.beat = world.position * world.bpm / 60.0;
+        world.loudness = 0.05 + 0.15 * (-world.beat.fract() * 4.0).exp(); // like a kick on every beat
         s.set_world(world.clone());
         let c = cpu_time();
         let (items, next) = s.frame()?;
