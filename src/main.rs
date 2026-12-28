@@ -553,7 +553,7 @@ impl Host {
         });
         let b = &self.tap.beat;
         json!({"player": player, "quiet": self.quiet, "translation": self.translation.state, "lyrics": {"state": self.lyrics.state, "lines": self.lyrics.found.as_ref().map_or(0, |l| l.lines.len()), "word_timed": self.lyrics.found.as_ref().is_some_and(|l| l.lines.iter().any(|l| l.words.len() > 1))}, "cpu": self.usage.2, "memory": resident(std::process::id()) + self.tap.pid().map_or(0.0, resident),
-            "beat": {"bpm": b.bpm(), "sure": b.sure, "count": b.count(now), "loudness": b.loudness}, "extensions": exts})
+            "beat": {"given": b.given, "bpm": b.bpm(), "sure": b.sure, "count": b.count(now), "loudness": b.loudness}, "extensions": exts})
         .to_string()
     }
 }
@@ -954,6 +954,7 @@ fn run() -> Res<()> {
         h.look_up();
         let wants_sound = h.uses("sound");
         let who = h.player.as_ref().filter(|p| wants_sound && p.clock.playing).map(|p| (p.name.clone(), p.pid));
+        h.tap.beat.given = h.player.as_ref().map_or(0.0, |p| p.song.bpm);
         h.tap.tend(who.as_ref().map(|(n, p)| (n.as_str(), *p)));
 
         // 5. drawing

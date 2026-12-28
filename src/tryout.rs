@@ -27,7 +27,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
     let set_language = set.get("translate").and_then(|v| v.as_str()).unwrap_or("English").to_string();
     let cache = crate::home("XDG_CACHE_HOME", ".cache");
-    let song = Song { id: "/try".into(), title: text("title", "Test Song"), artist: text("artist", "Test Artist"), album: String::new(), cover: text("cover", ""), length: num("length", 200.0) };
+    let song = Song { id: "/try".into(), title: text("title", "Test Song"), artist: text("artist", "Test Artist"), album: String::new(), cover: text("cover", ""), length: num("length", 200.0), bpm: num("bpm", 120.0) };
     let wants = |p: &str| m.permissions.iter().any(|x| x == p);
     let mut world = World { song, has_player: true, playing: !opt.contains_key("paused"), bpm: num("bpm", 120.0), sure: 0.5, loudness: 0.1, quiet: opt.contains_key("quiet"), lyrics_state: "searching", ..World::default() };
     let s = Script::load(dir, &m, set, Map::new(), cache.clone(), world.clone())?;

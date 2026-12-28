@@ -16,6 +16,8 @@ pub struct Song {
     pub album: String,
     pub cover: String,
     pub length: f64,
+    /// Beats a minute, when the player knows, otherwise 0.
+    pub bpm: f64,
 }
 
 /// Song position between reports. Runs on the reported position, or on events alone
@@ -118,6 +120,7 @@ fn song(props: &PropMap) -> Song {
         album: text(&m, "xesam:album"),
         cover: text(&m, "mpris:artUrl"),
         length: m.get("mpris:length").map_or(0.0, |v| number(&v.0) / 1e6),
+        bpm: m.get("xesam:audioBPM").map_or(0.0, |v| number(&v.0)).clamp(0.0, 400.0),
     }
 }
 

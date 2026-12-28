@@ -173,11 +173,13 @@ pub struct Beat {
     count: f64,
     pub sure: f64,
     pub loudness: f64,
+    /// The tempo the player gives for the song, 0 without one. Then only the moment of the beat is worked out.
+    pub given: f64,
 }
 
 impl Beat {
     pub fn new() -> Self {
-        Beat { low: [0.0; 2], mid: 0.0, sums: [0.0; 3], in_hop: 0, old: [0.0; 3], jumps: vec![], fresh: 0, samples: 0, origin: None, period: 0.5, rival: (0.0, 0), anchor: None, count: 0.0, sure: 0.0, loudness: 0.0 }
+        Beat { low: [0.0; 2], mid: 0.0, sums: [0.0; 3], in_hop: 0, old: [0.0; 3], jumps: vec![], fresh: 0, samples: 0, origin: None, period: 0.5, rival: (0.0, 0), anchor: None, count: 0.0, sure: 0.0, loudness: 0.0, given: 0.0 }
     }
     /// Forgets the sound but keeps counting at the last tempo.
     pub fn restart(&mut self) {
@@ -255,6 +257,19 @@ impl Beat {
             self.sure = 0.0;
             return;
         }
+        // a new tempo counts from now on, not back to the last beat that was sure
+        if let Some(end) = self.heard_until().filter(|_| self.anchor.is_some()) {
+            self.count = self.count(end);
+            self.anchor = Some(end);
+        }
+        if (40.0..=240.0).contains(&self.given) {
+            self.period = 60.0 / self.given;
+            let l = (self.period * 100.0).round() as usize;
+            let there = (l.saturating_sub(1)..=l + 1).filter_map(|i| ac.get(i)).cloned().fold(0.0, f32::max);
+            self.sure = (there / ac[0]).clamp(0.2, 1.0) as f64;
+            self.rival.1 = 0;
+            return self.line_up();
+        }
         let near = |l: usize| (l.saturating_sub(1)..=l + 1).filter_map(|i| ac.get(i)).cloned().fold(f32::MIN, f32::max);
         let (mut best, mut score) = (0, f32::MIN);
         for l in LAG_MIN..=LAG_MAX.min(top / 2) {
@@ -272,11 +287,6 @@ impl Beat {
             l as f64 + if bend < 0.0 { (0.5 * (a - c) / bend).clamp(-0.5, 0.5) as f64 } else { 0.0 }
         };
         let period = peak(2 * best) / 2.0 / 100.0;
-        // a new tempo counts from now on, not back to the last beat that was sure
-        if let Some(end) = self.heard_until().filter(|_| self.anchor.is_some()) {
-            self.count = self.count(end);
-            self.anchor = Some(end);
-        }
         self.sure = (ac[best] / ac[0]).clamp(0.0, 1.0) as f64;
         if self.sure < 0.08 {
             return;
@@ -385,6 +395,17 @@ mod tests {
         let mut quiet = Beat::new();
         follow(&mut quiet, &vec![0.0; RATE * 10], t, 0);
         assert_eq!(quiet.sure, 0.0);
+    }
+
+    #[test]
+    fn a_given_tempo_is_kept_and_the_beat_still_found() {
+        // alone it would be heard as half of this
+        let (mut b, t) = (Beat::new(), Instant::now());
+        b.given = 174.0;
+        follow(&mut b, &song(174.2, 14.0), t, 0);
+        assert!((b.bpm() - 174.0).abs() < 0.01);
+        let c = b.count(t + Duration::from_secs_f64((14.0f64 * 174.2 / 60.0).floor() * 60.0 / 174.2));
+        assert!((c - c.round()).abs() < 0.15, "{c}");
     }
 
     #[test]
