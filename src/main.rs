@@ -101,6 +101,7 @@ impl Host {
             out.insert("_y".into(), json!(m.window.y));
             out.insert("_scale".into(), json!(1.0));
             out.insert("_stick".into(), json!(true));
+            out.insert("_smooth".into(), json!(false));
             out.extend(m.setting.iter().map(|s| (s.key.clone(), s.default.clone())));
         }
         for (k, v) in self.conf(&e.id, "set") {
@@ -248,7 +249,9 @@ impl Host {
             if !e.in_sight || !e.next.is_some_and(|t| t <= now) {
                 continue;
             }
-            let scale = self.settings(e)["_scale"].as_f64().unwrap_or(1.0).clamp(0.25, 4.0);
+            let set = self.settings(e);
+            let scale = set["_scale"].as_f64().unwrap_or(1.0).clamp(0.25, 4.0);
+            let world = World { quiet: world.quiet && set["_smooth"] != true, ..world.clone() };
             let e = &mut self.exts[i];
             let (Some(s), Some(o), Ok(m)) = (&e.script, &mut e.overlay, &e.manifest) else { continue };
             let gap = Duration::from_secs_f64(1.0 / if world.quiet { m.window.fps.min(5.0) } else { m.window.fps });
@@ -257,7 +260,8 @@ impl Host {
                 continue;
             }
             let began = ext::cpu_time();
-            s.set_world(world.clone());
+            let playing = world.playing;
+            s.set_world(world);
             let r = s.frame().and_then(|(items, next)| {
                 o.paint(&self.desk, items, scale, &mut s.pictures(), false).map_err(|e| e.to_string())?;
                 Ok(next)
@@ -267,7 +271,7 @@ impl Host {
             e.last = Some(now);
             match r {
                 // paused music means nothing moves until something happens
-                Ok(next) => e.next = next.filter(|_| world.playing).map(|n| now + Duration::from_secs_f64(n.clamp(0.0, 3600.0)).max(gap)),
+                Ok(next) => e.next = next.filter(|_| playing).map(|n| now + Duration::from_secs_f64(n.clamp(0.0, 3600.0)).max(gap)),
                 Err(why) => fail(&self.desk, e, why),
             }
         }
@@ -324,7 +328,7 @@ impl Host {
                     number(p.1, p.2)
                 } else if key == "_anchor" {
                     v.as_str().filter(|a| ANCHORS.contains(a)).map(|a| json!(a))
-                } else if key == "_stick" {
+                } else if key == "_stick" || key == "_smooth" {
                     v.as_bool().map(|b| json!(b))
                 } else {
                     m.setting.iter().find(|s| s.key == key).and_then(|s| match s.kind.as_str() {

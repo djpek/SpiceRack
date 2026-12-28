@@ -253,7 +253,7 @@ impl Beat {
         let near = |l: usize| (l.saturating_sub(1)..=l + 1).filter_map(|i| ac.get(i)).cloned().fold(f32::MIN, f32::max);
         let (mut best, mut score) = (0, f32::MIN);
         for l in LAG_MIN..=LAG_MAX.min(top / 2) {
-            let far = ((l as f32 / 50.0).log2() / 0.9).powi(2); // people tap near 120
+            let far = ((l as f32 / 57.0).log2() / 0.9).powi(2); // people nod near 105, not at double time
             let s = (ac[l] + 0.5 * near(2 * l)) * (-0.5 * far).exp();
             if s > score {
                 (best, score) = (l, s);
@@ -275,10 +275,12 @@ impl Beat {
             self.period += 0.3 * (period - self.period);
             self.rival.1 = 0;
         } else {
-            // a new tempo has to be seen three times before it wins
+            // a new tempo has to be seen three times before it wins, half or double the old one far longer
+            let turn = (period / self.period).log2();
+            let needed = if (turn.abs() - 1.0).abs() < 0.06 && self.anchor.is_some() { 16 } else { 3 };
             let same = (period / self.rival.0 - 1.0).abs() < 0.04;
             self.rival = (period, if same { self.rival.1 + 1 } else { 1 });
-            if self.rival.1 < 3 && self.anchor.is_some() {
+            if self.rival.1 < needed && self.anchor.is_some() {
                 return;
             }
             self.rival.1 = 0;

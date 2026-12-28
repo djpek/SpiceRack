@@ -50,7 +50,7 @@ A frame is drawn after each.
 | `sr.playing()`, `sr.position()` | true/false, seconds |
 | `sr.play_pause()`, `sr.next()`, `sr.previous()`, `sr.seek(seconds)` | control the player |
 | `sr.beat()` | `{count, bpm, sure, loudness}`. `count` grows by 1 each beat, with a fraction. Needs `sound` |
-| `sr.quiet()` | true while Blender or a game runs: 5 frames a second, leave out effects |
+| `sr.quiet()` | true while Blender or a game runs: 5 frames a second, leave out effects. A person can switch this off per extension |
 | `sr.box(x, y, w, h, color, radius)` | filled box. Colors are `#rrggbb` or `#rrggbbaa` |
 | `sr.text(text, x, y, {size, width, color, bold, align})` | one line, cut with "…" at `width` |
 | `sr.load(file, {frames, green})` | a picture from the folder (`frames` side by side), or a video or GIF picked in a `file` setting |
