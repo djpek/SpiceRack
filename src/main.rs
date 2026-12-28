@@ -631,6 +631,34 @@ fn open_window() {
     }
 }
 
+/// `spicerack translate [LANGUAGE]`: for other programs, such as a player with its own lyrics. Takes
+/// {"title", "artist", "lines"} as JSON, gives a JSON list with a text for each line.
+fn translate(language: Option<&String>) -> Result<String, String> {
+    #[derive(serde::Deserialize)]
+    struct Ask {
+        title: String,
+        artist: String,
+        lines: Vec<String>,
+    }
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut std::io::Read::take(std::io::stdin(), 1 << 20), &mut s).map_err(|e| e.to_string())?;
+    let ask: Ask = serde_json::from_str(&s).map_err(|e| e.to_string())?;
+    // without a language, the one picked for SpiceRack's own lyrics
+    let conf = std::fs::read_to_string(home("XDG_CONFIG_HOME", ".config").join("config.json")).unwrap_or_default();
+    let conf: Json = serde_json::from_str(&conf).unwrap_or_default();
+    let set = conf["extensions"]["lyrics"]["set"]["translate"].as_str().filter(|l| *l != "off");
+    let to = language.map(|l| l.as_str()).or(set).unwrap_or("English");
+    let song = mpris::Song { title: ask.title, artist: ask.artist, ..Default::default() };
+    let out = online::translation(&song, &ask.lines, to, &home("XDG_CACHE_HOME", ".cache"));
+    match out {
+        Ok(l) => Ok(json!(l.unwrap_or_else(|| vec![String::new(); ask.lines.len()])).to_string()),
+        Err(e) if e == online::NO_KEY => Err("Add your Gemini key in the SpiceRack window".into()),
+        Err(e) if e.contains("429") => Err("Gemini's free limit is used up for now".into()),
+        Err(e) if e.contains("error: 40") => Err("Gemini did not accept the key".into()),
+        Err(_) => Err("Gemini can't be reached".into()),
+    }
+}
+
 /// The settings service and the tray icon, both on the message bus.
 fn publish(bus: &LocalConnection, shared: &Arc<Mutex<Shared>>) -> Res<()> {
     let mut cr = Crossroads::new();
@@ -687,6 +715,15 @@ fn join_tray(bus: &LocalConnection) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "translate") {
+        match translate(args.get(1)) {
+            Ok(l) => return println!("{l}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.first().is_some_and(|a| a == "try") {
         match tryout::run(&args[1..]) {
             Ok(()) => return,
