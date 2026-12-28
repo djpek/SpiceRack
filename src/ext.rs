@@ -1,0 +1,468 @@
+//! Extensions: the manifest, the sandboxed Luau script and the list of things it draws.
+use crate::media::Pictures;
+use mlua::{Function, Lua, Table, Value, VmState};
+use serde::Deserialize;
+use serde_json::{json, Map, Value as Json};
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, SystemTime};
+
+/// Processor time one call into a script may take.
+const FRAME_LIMIT: Duration = Duration::from_millis(10);
+const START_LIMIT: Duration = Duration::from_millis(300);
+const MEMORY_LIMIT: usize = 16 << 20;
+const MAX_ITEMS: usize = 1000;
+const MAX_TEXT: usize = 4000;
+pub const PERMISSIONS: [&str; 1] = ["sound"];
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub name: String,
+    pub author: String,
+    pub license: String,
+    #[serde(default)]
+    pub description: String,
+    pub api: u32,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    pub window: WindowSpec,
+    #[serde(default)]
+    pub setting: Vec<Setting>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct WindowSpec {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default = "thirty")]
+    pub fps: f64,
+    #[serde(default)]
+    pub clicks: bool,
+    #[serde(default = "corner")]
+    pub anchor: String,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+}
+fn thirty() -> f64 {
+    30.0
+}
+fn corner() -> String {
+    "bottom-right".into()
+}
+
+#[derive(Deserialize, serde::Serialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Setting {
+    pub key: String,
+    pub label: String,
+    /// number, toggle, choice or file
+    pub kind: String,
+    pub default: Json,
+    #[serde(default)]
+    pub min: f64,
+    #[serde(default)]
+    pub max: f64,
+    #[serde(default)]
+    pub step: f64,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+impl Manifest {
+    pub fn read(dir: &Path) -> Result<Manifest, String> {
+        let s = std::fs::read_to_string(dir.join("extension.toml")).map_err(|e| format!("extension.toml: {e}"))?;
+        let mut m: Manifest = toml::from_str(&s).map_err(|e| format!("extension.toml: {e}"))?;
+        if m.api != 1 {
+            return Err(format!("needs function set {}, this SpiceRack has 1", m.api));
+        }
+        if let Some(p) = m.permissions.iter().find(|p| !PERMISSIONS.contains(&p.as_str())) {
+            return Err(format!("asks for something unknown: {p}"));
+        }
+        if !(16..=2000).contains(&m.window.width) || !(16..=2000).contains(&m.window.height) {
+            return Err("the window must be 16 to 2000 wide and high".into());
+        }
+        if let Some(s) = m.setting.iter().find(|s| !["number", "toggle", "choice", "file"].contains(&s.kind.as_str()) || s.key.starts_with('_')) {
+            return Err(format!("setting {} has an unknown kind or a name starting with _", s.key));
+        }
+        m.window.fps = m.window.fps.clamp(1.0, 30.0);
+        Ok(m)
+    }
+}
+
+pub fn changed(dir: &Path) -> Option<SystemTime> {
+    let t = |f: &str| std::fs::metadata(dir.join(f)).and_then(|m| m.modified()).ok();
+    t("extension.toml").max(t("main.luau"))
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+impl Rect {
+    pub fn union(self, o: Rect) -> Rect {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        Rect { x, y, w: (self.x + self.w).max(o.x + o.w) - x, h: (self.y + self.h).max(o.y + o.h) - y }
+    }
+    pub fn touches(self, o: Rect) -> bool {
+        self.x < o.x + o.w && o.x < self.x + self.w && self.y < o.y + o.h && o.y < self.y + self.h
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum What {
+    Box { radius: f64 },
+    Text { text: String, size: f64, bold: bool, align: u8 },
+    Picture { id: usize, frame: usize },
+}
+#[derive(Clone, PartialEq, Debug)]
+pub struct Item {
+    pub at: Rect,
+    pub color: [f64; 4],
+    pub what: What,
+}
+
+/// The areas that differ between two drawings.
+pub fn damage(old: &[Item], new: &[Item]) -> Vec<Rect> {
+    let mut out: Vec<Rect> = vec![];
+    for i in 0..old.len().max(new.len()) {
+        let (a, b) = (old.get(i), new.get(i));
+        if a == b {
+            continue;
+        }
+        for r in [a, b].into_iter().flatten().map(|x| x.at) {
+            match out.iter().position(|o| o.touches(r)) {
+                Some(k) => out[k] = out[k].union(r),
+                None => out.push(r),
+            }
+        }
+    }
+    if out.len() > 8 {
+        return vec![out.into_iter().reduce(Rect::union).unwrap()];
+    }
+    out
+}
+
+/// What a script can see of the world, refreshed before each call.
+#[derive(Default, Clone)]
+pub struct World {
+    pub song: crate::mpris::Song,
+    pub has_player: bool,
+    pub playing: bool,
+    pub position: f64,
+    pub beat: f64,
+    pub bpm: f64,
+    pub sure: f64,
+    pub loudness: f64,
+    pub quiet: bool,
+}
+
+struct Inner {
+    world: RefCell<World>,
+    items: RefCell<Vec<Item>>,
+    settings: RefCell<Map<String, Json>>,
+    saved: RefCell<Map<String, Json>>,
+    saved_dirty: Cell<bool>,
+    asks: RefCell<Vec<Ask>>,
+    pictures: RefCell<Pictures>,
+    deadline: Cell<Duration>,
+}
+
+/// Things a script asks the host to do.
+#[derive(Debug)]
+pub enum Ask {
+    Press(&'static str),
+    Seek(f64),
+}
+
+pub struct Script {
+    lua: Lua,
+    inner: Rc<Inner>,
+}
+
+pub fn cpu_time() -> Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+fn color(v: Option<String>) -> mlua::Result<[f64; 4]> {
+    let s = v.unwrap_or_else(|| "#ffffff".into());
+    let h = s.trim_start_matches('#');
+    let n = u32::from_str_radix(h, 16).ok().filter(|_| h.len() == 6 || h.len() == 8);
+    let n = n.ok_or_else(|| mlua::Error::runtime(format!("{s} is not a color, write #rrggbb or #rrggbbaa")))?;
+    let n = if h.len() == 6 { n << 8 | 255 } else { n };
+    Ok([24, 16, 8, 0].map(|k| (n >> k & 255) as f64 / 255.0))
+}
+
+fn to_lua(lua: &Lua, v: &Json) -> mlua::Result<Value> {
+    Ok(match v {
+        Json::Bool(b) => Value::Boolean(*b),
+        Json::Number(n) => Value::Number(n.as_f64().unwrap_or(0.0)),
+        Json::String(s) => Value::String(lua.create_string(s)?),
+        _ => Value::Nil,
+    })
+}
+
+impl Script {
+    pub fn load(dir: &Path, m: &Manifest, settings: Map<String, Json>, saved: Map<String, Json>, cache: PathBuf) -> Result<Script, String> {
+        let code = std::fs::read_to_string(dir.join("main.luau")).map_err(|e| format!("main.luau: {e}"))?;
+        let inner = Rc::new(Inner {
+            world: Default::default(),
+            items: Default::default(),
+            settings: RefCell::new(settings),
+            saved: RefCell::new(saved),
+            saved_dirty: Cell::new(false),
+            asks: Default::default(),
+            pictures: RefCell::new(Pictures::new(dir.to_path_buf(), cache)),
+            deadline: Cell::new(Duration::ZERO),
+        });
+        let s = Script { lua: Lua::new(), inner };
+        s.setup(m, &code).map_err(|e| e.to_string())?;
+        Ok(s)
+    }
+
+    fn setup(&self, m: &Manifest, code: &str) -> mlua::Result<()> {
+        let lua = &self.lua;
+        lua.set_memory_limit(MEMORY_LIMIT)?;
+        let sr = lua.create_table()?;
+        let i = &self.inner;
+        macro_rules! add {
+            ($name:literal, |$lua:ident, $w:ident, $a:pat_param $(: $t:ty)?| $body:expr) => {{
+                let $w = i.clone();
+                sr.set($name, lua.create_function(move |$lua, $a $(: $t)?| $body)?)?;
+            }};
+        }
+        let size = (m.window.width as f64, m.window.height as f64);
+        sr.set("width", size.0)?;
+        sr.set("height", size.1)?;
+
+        add!("song", |lua, w, (): ()| {
+            let w = w.world.borrow();
+            if !w.has_player {
+                return Ok(None);
+            }
+            let t = lua.create_table()?;
+            t.set("id", w.song.id.as_str())?;
+            t.set("title", w.song.title.as_str())?;
+            t.set("artist", w.song.artist.as_str())?;
+            t.set("album", w.song.album.as_str())?;
+            t.set("length", w.song.length)?;
+            Ok(Some(t))
+        });
+        add!("playing", |_l, w, (): ()| Ok(w.world.borrow().playing));
+        add!("position", |_l, w, (): ()| Ok(w.world.borrow().position));
+        add!("quiet", |_l, w, (): ()| Ok(w.world.borrow().quiet));
+        let sound = m.permissions.iter().any(|p| p == "sound");
+        add!("beat", |lua, w, (): ()| {
+            if !sound {
+                return Err(mlua::Error::runtime("sr.beat needs permissions = [\"sound\"]"));
+            }
+            let w = w.world.borrow();
+            let t = lua.create_table()?;
+            t.set("count", w.beat)?;
+            t.set("bpm", w.bpm)?;
+            t.set("sure", w.sure)?;
+            t.set("loudness", w.loudness)?;
+            Ok(t)
+        });
+
+        for (name, button) in [("play_pause", "PlayPause"), ("next", "Next"), ("previous", "Previous")] {
+            let w = i.clone();
+            sr.set(name, lua.create_function(move |_, ()| Ok(w.asks.borrow_mut().push(Ask::Press(button))))?)?;
+        }
+        add!("seek", |_l, w, to: f64| {
+            if to.is_finite() {
+                w.asks.borrow_mut().push(Ask::Seek(to));
+            }
+            Ok(())
+        });
+
+        add!("setting", |lua, w, key: String| match w.settings.borrow().get(&key) {
+            Some(v) => to_lua(lua, v),
+            None => Err(mlua::Error::runtime(format!("there is no setting called {key}"))),
+        });
+        add!("load_value", |lua, w, key: String| w.saved.borrow().get(&key).map_or(Ok(Value::Nil), |v| to_lua(lua, v)));
+        add!("save_value", |_l, w, (key, v): (String, Value)| {
+            let v = match v {
+                Value::Nil => Json::Null,
+                Value::Boolean(b) => json!(b),
+                Value::Integer(n) => json!(n),
+                Value::Number(n) => json!(n),
+                Value::String(s) if s.as_bytes().len() <= MAX_TEXT => json!(s.to_string_lossy()),
+                _ => return Err(mlua::Error::runtime("only short text, numbers and true/false can be saved")),
+            };
+            let mut all = w.saved.borrow_mut();
+            if all.len() >= 200 && !all.contains_key(&key) {
+                return Err(mlua::Error::runtime("at most 200 values can be saved"));
+            }
+            all.insert(key.chars().take(100).collect(), v);
+            w.saved_dirty.set(true);
+            Ok(())
+        });
+
+        fn push(w: &Inner, it: Item) -> mlua::Result<()> {
+            let ok = [it.at.x, it.at.y, it.at.w, it.at.h].iter().all(|v| v.is_finite());
+            let mut all = w.items.borrow_mut();
+            if !ok || all.len() >= MAX_ITEMS {
+                return Err(mlua::Error::runtime(if ok { "too many things drawn at once" } else { "a position is not a number" }));
+            }
+            all.push(it);
+            Ok(())
+        }
+        add!("box", |_l, w, (x, y, bw, h, c, radius): (f64, f64, f64, f64, Option<String>, Option<f64>)| {
+            push(&w, Item { at: Rect { x, y, w: bw, h }, color: color(c)?, what: What::Box { radius: radius.unwrap_or(0.0) } })
+        });
+        add!("text", |_l, w, (text, x, y, o): (String, f64, f64, Option<Table>)| {
+            let get = |k: &str| -> mlua::Result<Option<f64>> { o.as_ref().map_or(Ok(None), |o| o.get(k)) };
+            let size = get("size")?.unwrap_or(16.0).clamp(4.0, 300.0);
+            let width = get("width")?.unwrap_or(size * 20.0);
+            let bold = o.as_ref().map_or(Ok(None), |o| o.get::<Option<bool>>("bold"))?.unwrap_or(false);
+            let align = match o.as_ref().map_or(Ok(None), |o| o.get::<Option<String>>("align"))?.as_deref() {
+                Some("center") => 1,
+                Some("right") => 2,
+                _ => 0,
+            };
+            let c = color(o.as_ref().map_or(Ok(None), |o| o.get::<Option<String>>("color"))?)?;
+            let text: String = text.chars().take(MAX_TEXT).collect();
+            // one line, cut with an ellipsis at the width
+            push(&w, Item { at: Rect { x, y, w: width, h: (size * 1.5).ceil() }, color: c, what: What::Text { text, size, bold, align } })
+        });
+
+        // sr.load("cat.png", {frames = 8}) or sr.load(sr.setting("file"), {green = true})
+        add!("load", |lua, w, (file, o): (String, Option<Table>)| {
+            let frames = o.as_ref().map_or(Ok(None), |o| o.get::<Option<usize>>("frames"))?.unwrap_or(1).clamp(1, 64);
+            let green = o.as_ref().map_or(Ok(None), |o| o.get::<Option<bool>>("green"))?.unwrap_or(false);
+            // only its own pictures, or a file the person picked in a setting
+            let picked = w.settings.borrow().values().any(|v| v.as_str() == Some(&file)) && file.starts_with('/');
+            let id = w.pictures.borrow_mut().load(&file, picked, frames, green).map_err(mlua::Error::runtime)?;
+            let t = lua.create_table()?;
+            t.set("id", id)?;
+            Ok(t)
+        });
+        // frames, width, height. Frames is 0 while a video is still being prepared.
+        add!("picture_size", |_l, w, p: Table| Ok(w.pictures.borrow().size(p.get("id")?)));
+        add!("picture", |_l, w, (p, x, y, bw, h, o): (Table, f64, f64, f64, f64, Option<Table>)| {
+            let id = p.get("id")?;
+            let n = w.pictures.borrow().size(id).0;
+            if n == 0 {
+                return Ok(());
+            }
+            let frame = o.as_ref().map_or(Ok(None), |o| o.get::<Option<f64>>("frame"))?.unwrap_or(0.0);
+            let alpha = o.as_ref().map_or(Ok(None), |o| o.get::<Option<f64>>("alpha"))?.unwrap_or(1.0).clamp(0.0, 1.0);
+            let frame = (frame.max(0.0) as usize) % n;
+            push(&w, Item { at: Rect { x, y, w: bw, h }, color: [1.0, 1.0, 1.0, alpha], what: What::Picture { id, frame } })
+        });
+
+        sr.set_readonly(true);
+        lua.globals().set("sr", sr)?;
+        lua.globals().set("print", lua.create_function(|_, s: String| Ok(eprintln!("  script: {}", s.chars().take(500).collect::<String>())))?)?;
+        lua.sandbox(true)?;
+        let w = i.clone();
+        lua.set_interrupt(move |_| if cpu_time() > w.deadline.get() { Err(mlua::Error::runtime("took too long")) } else { Ok(VmState::Continue) });
+        self.limited(START_LIMIT, || lua.load(code).set_name("=main.luau").exec())
+    }
+
+    fn limited<R>(&self, limit: Duration, f: impl FnOnce() -> mlua::Result<R>) -> mlua::Result<R> {
+        self.inner.deadline.set(cpu_time() + limit);
+        let r = f();
+        self.inner.items.borrow_mut().shrink_to(MAX_ITEMS);
+        r
+    }
+
+    pub fn set_world(&self, w: World) {
+        *self.inner.world.borrow_mut() = w;
+    }
+    pub fn set_settings(&self, s: Map<String, Json>) {
+        *self.inner.settings.borrow_mut() = s;
+    }
+
+    /// Calls on_song, on_play, on_seek, on_setting, on_click... when the script has it.
+    pub fn event(&self, name: &str, args: impl mlua::IntoLuaMulti) -> Result<(), String> {
+        let f: Option<Function> = self.lua.globals().get(name).unwrap_or(None);
+        let Some(f) = f else { return Ok(()) };
+        let r = self.limited(FRAME_LIMIT, || f.call::<()>(args)).map_err(|e| e.to_string());
+        self.inner.items.borrow_mut().clear(); // drawing belongs in on_frame
+        r
+    }
+
+    /// Runs on_frame. Gives the drawing and the seconds to the next one, none meaning "when something happens".
+    pub fn frame(&self) -> Result<(Vec<Item>, Option<f64>), String> {
+        self.inner.items.borrow_mut().clear();
+        let f: Function = self.lua.globals().get("on_frame").map_err(|_| "there is no on_frame function".to_string())?;
+        let next = self.limited(FRAME_LIMIT, || f.call::<Option<f64>>(())).map_err(|e| e.to_string())?;
+        Ok((std::mem::take(&mut *self.inner.items.borrow_mut()), next.filter(|n| n.is_finite())))
+    }
+
+    pub fn asks(&self) -> Vec<Ask> {
+        std::mem::take(&mut *self.inner.asks.borrow_mut())
+    }
+    /// The saved values, when they changed.
+    pub fn saved(&self) -> Option<Map<String, Json>> {
+        self.inner.saved_dirty.replace(false).then(|| self.inner.saved.borrow().clone())
+    }
+    pub fn pictures(&self) -> std::cell::RefMut<'_, Pictures> {
+        self.inner.pictures.borrow_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(code: &str) -> Result<Script, String> {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("spicerack-test-{n}-{:?}", std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("extension.toml"), "name='t'\nauthor='a'\nlicense='MIT'\napi=1\n[window]\nwidth=100\nheight=100").unwrap();
+        std::fs::write(dir.join("main.luau"), code).unwrap();
+        let s = Script::load(&dir, &Manifest::read(&dir)?, Map::new(), Map::new(), dir.clone());
+        std::fs::remove_dir_all(&dir).unwrap();
+        s
+    }
+
+    #[test]
+    fn a_script_draws_and_says_when_to_come_back() {
+        let s = run("function on_frame() sr.box(1, 2, 3, 4, '#ff0000') return 0.5 end").unwrap();
+        let (items, next) = s.frame().unwrap();
+        assert_eq!((items.len(), items[0].color, next), (1, [1.0, 0.0, 0.0, 1.0], Some(0.5)));
+    }
+
+    #[test]
+    fn endless_work_is_stopped() {
+        let t = std::time::Instant::now();
+        assert!(run("while true do end").err().unwrap().contains("took too long"));
+        let s = run("function on_frame() pcall(function() while true do end end) while true do end end").unwrap();
+        assert!(s.frame().unwrap_err().contains("took too long"));
+        let s = run("function on_frame() string.find(string.rep('a', 5000), string.rep('a?', 5000) .. 'b') end").unwrap();
+        assert!(s.frame().is_err());
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn memory_is_limited() {
+        assert!(run("local t = {} for i = 1, 1e9 do t[i] = string.rep('x', 100000) .. i end").is_err());
+    }
+
+    #[test]
+    fn the_computer_is_out_of_reach() {
+        for code in ["io.open('/etc/passwd')", "os.execute('id')", "require('fs')", "sr.load('/etc/passwd')", "sr.load('../x.png')", "sr.beat()", "sr.box = nil", "loadstring('x')()"] {
+            assert!(run(code).is_err(), "{code} was allowed");
+        }
+    }
+
+    #[test]
+    fn only_changes_are_damaged() {
+        let it = |x: f64| Item { at: Rect { x, y: 0.0, w: 10.0, h: 10.0 }, color: [1.0; 4], what: What::Box { radius: 0.0 } };
+        assert!(damage(&[it(0.0), it(50.0)], &[it(0.0), it(50.0)]).is_empty());
+        assert_eq!(damage(&[it(0.0), it(50.0)], &[it(0.0), it(55.0)]), vec![Rect { x: 50.0, y: 0.0, w: 15.0, h: 10.0 }]);
+        assert_eq!(damage(&[it(0.0)], &[]), vec![it(0.0).at]);
+    }
+}

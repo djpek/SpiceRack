@@ -1,0 +1,316 @@
+//! See-through windows drawn by the processor, and what the desktop says about the player's window.
+use crate::ext::{damage, Item, Rect, What};
+use crate::media::Pictures;
+use cairo::{Context, Format, ImageSurface, Operator};
+use std::error::Error;
+use x11rb::connection::Connection;
+use x11rb::properties::{WmHints, WmSizeHints, WmSizeHintsSpecification};
+use x11rb::protocol::randr::ConnectionExt as _;
+use x11rb::protocol::shape::{self, ConnectionExt as _};
+use x11rb::protocol::shm::{self, ConnectionExt as _};
+use x11rb::protocol::xproto::*;
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+
+type Res<T> = Result<T, Box<dyn Error>>;
+
+x11rb::atom_manager! {
+    pub Atoms: AtomsCookie {
+        UTF8_STRING, _MOTIF_WM_HINTS, _NET_WM_NAME, _NET_WM_PID, _NET_WM_DESKTOP, _NET_CURRENT_DESKTOP,
+        _NET_CLIENT_LIST_STACKING, _NET_WM_STATE, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_BELOW,
+        _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_STATE_SKIP_PAGER, _NET_WM_STATE_STICKY,
+        _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_UTILITY, _NET_WM_USER_TIME,
+    }
+}
+
+/// Whole pixels: x, y, width, height.
+pub type Px = (i32, i32, i32, i32);
+
+pub struct Desktop {
+    pub conn: RustConnection,
+    pub root: Window,
+    pub atoms: Atoms,
+    visual: Visualid,
+    colors: Colormap,
+}
+
+impl Desktop {
+    pub fn open() -> Res<Desktop> {
+        let (conn, n) = x11rb::connect(None)?;
+        let screen = conn.setup().roots[n].clone();
+        let visual = screen
+            .allowed_depths
+            .iter()
+            .filter(|d| d.depth == 32)
+            .flat_map(|d| &d.visuals)
+            .find(|v| v.class == VisualClass::TRUE_COLOR)
+            .ok_or("the screen has no see-through windows")?
+            .visual_id;
+        conn.shm_query_version()?.reply()?;
+        let colors = conn.generate_id()?;
+        conn.create_colormap(ColormapAlloc::NONE, colors, screen.root, visual)?;
+        let atoms = Atoms::new(&conn)?.reply()?;
+        conn.change_window_attributes(screen.root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE))?;
+        Ok(Desktop { root: screen.root, atoms, visual, colors, conn })
+    }
+
+    fn numbers(&self, w: Window, prop: Atom) -> Vec<u32> {
+        let r = self.conn.get_property(false, w, prop, AtomEnum::ANY, 0, 4096).ok().and_then(|c| c.reply().ok());
+        r.and_then(|r| r.value32().map(|v| v.collect())).unwrap_or_default()
+    }
+
+    pub fn place(&self, w: Window) -> Option<Px> {
+        let g = self.conn.get_geometry(w).ok()?.reply().ok()?;
+        let p = self.conn.translate_coordinates(w, self.root, 0, 0).ok()?.reply().ok()?;
+        Some((p.dst_x as i32, p.dst_y as i32, g.width as i32, g.height as i32))
+    }
+
+    /// The biggest window that belongs to the player.
+    pub fn player_window(&self, name: &str, pid: u32) -> Option<Window> {
+        let short = name.split('.').next().unwrap_or(name).to_lowercase();
+        let all = self.numbers(self.root, self.atoms._NET_CLIENT_LIST_STACKING);
+        let found = all.into_iter().filter(|&w| {
+            let class = self.conn.get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok().and_then(|c| c.reply().ok());
+            class.is_some_and(|c| String::from_utf8_lossy(&c.value).to_lowercase().contains(&short))
+                || (pid != 0 && self.numbers(w, self.atoms._NET_WM_PID).first() == Some(&pid))
+        });
+        let w = found.max_by_key(|&w| self.place(w).map_or(0, |p| p.2 * p.3))?;
+        let mask = EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE;
+        self.conn.change_window_attributes(w, &ChangeWindowAttributesAux::new().event_mask(mask)).ok()?;
+        Some(w)
+    }
+
+    fn hidden(&self, w: Window) -> bool {
+        let desk = self.numbers(w, self.atoms._NET_WM_DESKTOP);
+        let now = self.numbers(self.root, self.atoms._NET_CURRENT_DESKTOP);
+        self.numbers(w, self.atoms._NET_WM_STATE).contains(&self.atoms._NET_WM_STATE_HIDDEN)
+            || matches!((desk.first(), now.first()), (Some(a), Some(b)) if a != b && *a != u32::MAX)
+    }
+
+    /// Whether the player's window is on show, and whether one other window covers the whole area.
+    pub fn sight(&self, player: Option<Window>, own: &[Window], area: Px) -> (bool, bool) {
+        if player.is_some_and(|w| self.hidden(w)) {
+            return (false, true);
+        }
+        let all = self.numbers(self.root, self.atoms._NET_CLIENT_LIST_STACKING);
+        // a free-standing one sits below every other window
+        let above = player.and_then(|p| all.iter().position(|&w| w == p)).map_or(0, |i| i + 1);
+        let covered = all[above..].iter().filter(|w| !own.contains(w)).any(|&w| {
+            self.place(w).is_some_and(|(x, y, ww, h)| x <= area.0 && y <= area.1 && x + ww >= area.0 + area.2 && y + h >= area.1 + area.3)
+                && !self.hidden(w)
+                && self.conn.get_geometry(w).ok().and_then(|c| c.reply().ok()).is_some_and(|g| g.depth != 32)
+        });
+        (true, covered)
+    }
+
+    pub fn main_monitor(&self) -> Px {
+        let all = self.conn.randr_get_monitors(self.root, true).ok().and_then(|c| c.reply().ok()).map(|r| r.monitors).unwrap_or_default();
+        let m = all.iter().find(|m| m.primary).or(all.first());
+        m.map_or((0, 0, 1920, 1080), |m| (m.x as i32, m.y as i32, m.width as i32, m.height as i32))
+    }
+}
+
+pub struct Overlay {
+    pub win: Window,
+    gc: Gcontext,
+    seg: shm::Seg,
+    memory: *mut libc::c_void,
+    surface: ImageSurface,
+    pub size: (i32, i32),
+    pub at: Option<(i32, i32)>,
+    pub shown: bool,
+    drawn: Vec<Item>,
+    fresh: bool,
+}
+
+impl Overlay {
+    /// On the player's window when given one: the window manager then keeps it just above that
+    /// window, below whatever covers it, and hides both together.
+    pub fn new(d: &Desktop, title: &str, size: (i32, i32), player: Option<Window>, clicks: bool) -> Res<Overlay> {
+        let c = &d.conn;
+        let a = &d.atoms;
+        let (w, h) = size;
+        let win = c.generate_id()?;
+        let aux = CreateWindowAux::new().background_pixel(0).border_pixel(0).colormap(d.colors).event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS);
+        c.create_window(32, win, d.root, 0, 0, w as u16, h as u16, 0, WindowClass::INPUT_OUTPUT, d.visual, &aux)?;
+        let gc = c.generate_id()?;
+        c.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0))?;
+        let set = PropMode::REPLACE;
+        c.change_property8(set, win, a._NET_WM_NAME, a.UTF8_STRING, format!("SpiceRack {title}").as_bytes())?;
+        c.change_property8(set, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"spicerack-overlay\0SpiceRack\0")?;
+        c.change_property32(set, win, a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, &[a._NET_WM_WINDOW_TYPE_UTILITY])?;
+        c.change_property32(set, win, a._MOTIF_WM_HINTS, a._MOTIF_WM_HINTS, &[2, 0, 0, 0, 0])?; // no frame
+        c.change_property32(set, win, a._NET_WM_USER_TIME, AtomEnum::CARDINAL, &[0])?; // never takes the keyboard
+        let mut state = vec![a._NET_WM_STATE_SKIP_TASKBAR, a._NET_WM_STATE_SKIP_PAGER];
+        match player {
+            Some(p) => c.change_property32(set, win, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, &[p])?,
+            None => {
+                state.extend([a._NET_WM_STATE_BELOW, a._NET_WM_STATE_STICKY]);
+                c.change_property32(set, win, a._NET_WM_DESKTOP, AtomEnum::CARDINAL, &[u32::MAX])?
+            }
+        };
+        c.change_property32(set, win, a._NET_WM_STATE, AtomEnum::ATOM, &state)?;
+        WmHints { input: Some(false), ..WmHints::new() }.set(c, win)?;
+        if !clicks {
+            c.shape_rectangles(shape::SO::SET, shape::SK::INPUT, ClipOrdering::UNSORTED, win, 0, 0, &[])?;
+        }
+
+        let stride = w * 4;
+        let bytes = (stride * h) as usize;
+        let (seg, memory) = unsafe {
+            let id = libc::shmget(libc::IPC_PRIVATE, bytes, libc::IPC_CREAT | 0o600);
+            if id < 0 {
+                return Err("no shared memory left".into());
+            }
+            let memory = libc::shmat(id, std::ptr::null(), 0);
+            let seg = c.generate_id()?;
+            let attached = c.shm_attach(seg, id as u32, true).map_err(|e| e.to_string()).and_then(|k| k.check().map_err(|e| e.to_string()));
+            libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut()); // freed once both sides let go
+            if memory as isize == -1 {
+                return Err("shared memory failed".into());
+            }
+            attached?;
+            (seg, memory)
+        };
+        // shmat gives zeroed memory that lives until Drop, after the surface is finished
+        let surface = unsafe { ImageSurface::create_for_data_unsafe(memory as *mut u8, Format::ARgb32, w, h, stride)? };
+        Ok(Overlay { win, gc, seg, memory, surface, size, at: None, shown: false, drawn: vec![], fresh: true })
+    }
+
+    pub fn move_to(&mut self, d: &Desktop, at: (i32, i32)) -> Res<()> {
+        if self.at == Some(at) {
+            return Ok(());
+        }
+        self.at = Some(at);
+        let (w, h) = self.size;
+        let hints = WmSizeHints {
+            position: Some((WmSizeHintsSpecification::UserSpecified, at.0, at.1)),
+            size: Some((WmSizeHintsSpecification::UserSpecified, w, h)),
+            min_size: Some((w, h)),
+            max_size: Some((w, h)),
+            ..WmSizeHints::new()
+        };
+        hints.set_normal_hints(&d.conn, self.win)?;
+        d.conn.configure_window(self.win, &ConfigureWindowAux::new().x(at.0).y(at.1))?;
+        Ok(())
+    }
+
+    pub fn show(&mut self, d: &Desktop, on: bool) -> Res<()> {
+        if on != self.shown {
+            self.shown = on;
+            if on {
+                d.conn.map_window(self.win)?;
+                self.fresh = true;
+            } else {
+                d.conn.unmap_window(self.win)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn expose(&self, d: &Desktop) -> Res<()> {
+        self.send(d, (0, 0, self.size.0, self.size.1))
+    }
+
+    fn send(&self, d: &Desktop, (x, y, w, h): Px) -> Res<()> {
+        let (tw, th) = (self.size.0 as u16, self.size.1 as u16);
+        d.conn.shm_put_image(self.win, self.gc, tw, th, x as u16, y as u16, w as u16, h as u16, x as i16, y as i16, 32, ImageFormat::Z_PIXMAP.into(), false, self.seg, 0)?;
+        Ok(())
+    }
+
+    /// Draws what changed since last time. Gives the number of pixels touched.
+    pub fn paint(&mut self, d: &Desktop, items: Vec<Item>, scale: f64, pics: &mut Pictures, force: bool) -> Res<i64> {
+        let all = Rect { x: 0.0, y: 0.0, w: self.size.0 as f64 / scale, h: self.size.1 as f64 / scale };
+        let areas = if self.fresh || force { vec![all] } else { damage(&self.drawn, &items) };
+        self.fresh = false;
+        let mut pixels = 0;
+        // shortcut: the X server may still be reading the last frame, fine at 30 fps, wait for its reply if tearing shows
+        let cr = Context::new(&self.surface)?;
+        let mut send = vec![];
+        for r in areas {
+            let x = ((r.x * scale).floor() as i32 - 1).max(0);
+            let y = ((r.y * scale).floor() as i32 - 1).max(0);
+            let w = ((((r.x + r.w) * scale).ceil() as i32).saturating_add(1)).min(self.size.0) - x;
+            let h = ((((r.y + r.h) * scale).ceil() as i32).saturating_add(1)).min(self.size.1) - y;
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            cr.save()?;
+            cr.rectangle(x as f64, y as f64, w as f64, h as f64);
+            cr.clip();
+            cr.set_operator(Operator::Clear);
+            cr.paint()?;
+            cr.set_operator(Operator::Over);
+            cr.scale(scale, scale);
+            let area = Rect { x: x as f64 / scale, y: y as f64 / scale, w: w as f64 / scale, h: h as f64 / scale };
+            for it in items.iter().filter(|i| i.at.touches(area)) {
+                draw(&cr, it, scale, pics)?;
+            }
+            cr.restore()?;
+            pixels += w as i64 * h as i64;
+            send.push((x, y, w, h));
+        }
+        drop(cr);
+        self.surface.flush();
+        for s in send {
+            self.send(d, s)?;
+        }
+        self.drawn = items;
+        Ok(pixels)
+    }
+
+    pub fn close(self, d: &Desktop) {
+        let _ = d.conn.shm_detach(self.seg);
+        let _ = d.conn.free_gc(self.gc);
+        let _ = d.conn.destroy_window(self.win);
+    }
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        self.surface.finish();
+        unsafe { libc::shmdt(self.memory) };
+    }
+}
+
+fn draw(cr: &Context, it: &Item, scale: f64, pics: &mut Pictures) -> Result<(), cairo::Error> {
+    let [r, g, b, a] = it.color;
+    let Rect { x, y, w, h } = it.at;
+    cr.save()?;
+    match &it.what {
+        What::Box { radius } => {
+            let q = radius.clamp(0.0, w.min(h).max(0.0) / 2.0);
+            let turn = std::f64::consts::FRAC_PI_2;
+            cr.new_path();
+            cr.arc(x + w - q, y + q, q, -turn, 0.0);
+            cr.arc(x + w - q, y + h - q, q, 0.0, turn);
+            cr.arc(x + q, y + h - q, q, turn, 2.0 * turn);
+            cr.arc(x + q, y + q, q, 2.0 * turn, 3.0 * turn);
+            cr.close_path();
+            cr.set_source_rgba(r, g, b, a);
+            cr.fill()?;
+        }
+        What::Text { text, size, bold, align } => {
+            let l = pangocairo::functions::create_layout(cr);
+            let mut font = pango::FontDescription::from_string(if *bold { "Sans Bold" } else { "Sans" });
+            font.set_absolute_size(size * pango::SCALE as f64);
+            l.set_font_description(Some(&font));
+            l.set_width((w * pango::SCALE as f64) as i32);
+            l.set_ellipsize(pango::EllipsizeMode::End);
+            l.set_single_paragraph_mode(true);
+            l.set_alignment([pango::Alignment::Left, pango::Alignment::Center, pango::Alignment::Right][*align as usize % 3]);
+            l.set_text(text);
+            cr.move_to(x, y);
+            cr.set_source_rgba(r, g, b, a);
+            pangocairo::functions::show_layout(cr, &l);
+        }
+        What::Picture { id, frame } => {
+            // drawn in screen pixels, so a scaled frame is copied and not scaled again
+            let (px, py) = ((x * scale).round(), (y * scale).round());
+            cr.identity_matrix();
+            cr.translate(px, py);
+            pics.draw(cr, *id, *frame, (w * scale).round() as i32, (h * scale).round() as i32, a)?;
+        }
+    }
+    cr.restore()
+}

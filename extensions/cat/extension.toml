@@ -1,0 +1,44 @@
+name = "Cat"
+author = "Dj vrYT"
+license = "Apache-2.0"
+description = "A pet that dances on the beat."
+api = 1
+permissions = ["sound"]
+
+[window]
+width = 180
+height = 180
+fps = 24
+anchor = "bottom-right"
+x = -24
+y = -100
+
+[[setting]]
+key = "file"
+label = "My own video or GIF"
+kind = "file"
+default = ""
+
+[[setting]]
+key = "beats"
+label = "Beats in one round of my video"
+kind = "number"
+default = 4
+min = 1
+max = 32
+step = 1
+
+[[setting]]
+key = "green"
+label = "Remove a green background"
+kind = "toggle"
+default = false
+
+[[setting]]
+key = "early"
+label = "Dance earlier (+) or later (-), milliseconds"
+kind = "number"
+default = 0
+min = -500
+max = 500
+step = 10

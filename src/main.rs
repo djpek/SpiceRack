@@ -1,0 +1,735 @@
+//! SpiceRack: light extensions for any music player.
+mod audio;
+mod ext;
+mod media;
+mod mpris;
+mod window;
+
+use dbus::blocking::LocalConnection;
+use dbus::channel::{MatchingReceiver, Sender};
+use dbus::message::MatchRule;
+use dbus_crossroads::Crossroads;
+use ext::{Ask, Manifest, Script, World};
+use serde_json::{json, Map, Value as Json};
+use std::cell::RefCell;
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use window::{Desktop, Overlay};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::Window;
+use x11rb::protocol::Event;
+
+const NAME: &str = "com.djvryt.SpiceRack";
+const TICK: Duration = Duration::from_secs(1);
+/// Placement settings every extension has, next to its own.
+const PLACE: [(&str, f64, f64); 3] = [("_x", -4000.0, 4000.0), ("_y", -4000.0, 4000.0), ("_scale", 0.25, 4.0)];
+const ANCHORS: [&str; 7] = ["top-left", "top", "top-right", "center", "bottom-left", "bottom", "bottom-right"];
+
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn home(var: &str, or: &str) -> PathBuf {
+    let base = std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute());
+    base.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(or)).join("spicerack")
+}
+
+/// Orders from the settings window and the tray.
+enum Order {
+    Set(String, String, Json),
+    Open,
+    Quit,
+}
+#[derive(Default)]
+struct Shared {
+    state: String,
+    asked: Option<Instant>,
+    orders: Vec<Order>,
+}
+
+struct Extension {
+    id: String,
+    dir: PathBuf,
+    manifest: Result<Manifest, String>,
+    stamp: Option<SystemTime>,
+    script: Option<Script>,
+    overlay: Option<Overlay>,
+    parent: Option<Window>,
+    /// Why it was switched off, if it was.
+    error: Option<String>,
+    next: Option<Instant>,
+    last: Option<Instant>,
+    in_sight: bool,
+    spent: Duration,
+    frames: u32,
+    cost: (f64, u32),
+}
+
+struct Host {
+    bus: LocalConnection,
+    desk: Desktop,
+    shared: Arc<Mutex<Shared>>,
+    config: Json,
+    config_dirty: bool,
+    player: Option<mpris::Player>,
+    window: Option<Window>,
+    tap: audio::Tap,
+    exts: Vec<Extension>,
+    quiet: Option<String>,
+    usage: (Instant, u64, f64),
+}
+
+impl Host {
+    fn conf(&self, id: &str, part: &str) -> Map<String, Json> {
+        self.config["extensions"][id][part].as_object().cloned().unwrap_or_default()
+    }
+    fn is_on(&self, id: &str) -> bool {
+        self.config["extensions"][id]["on"] == true
+    }
+    /// Permissions the extension wants that have not been agreed to.
+    fn missing(&self, e: &Extension) -> Vec<String> {
+        let ok = self.config["extensions"][&e.id]["allowed"].as_array().cloned().unwrap_or_default();
+        e.manifest.as_ref().map(|m| m.permissions.iter().filter(|p| !ok.contains(&json!(p))).cloned().collect()).unwrap_or_default()
+    }
+    /// The person's settings over the defaults.
+    fn settings(&self, e: &Extension) -> Map<String, Json> {
+        let mut out = Map::new();
+        if let Ok(m) = &e.manifest {
+            out.insert("_anchor".into(), json!(m.window.anchor));
+            out.insert("_x".into(), json!(m.window.x));
+            out.insert("_y".into(), json!(m.window.y));
+            out.insert("_scale".into(), json!(1.0));
+            out.insert("_stick".into(), json!(true));
+            out.extend(m.setting.iter().map(|s| (s.key.clone(), s.default.clone())));
+        }
+        for (k, v) in self.conf(&e.id, "set") {
+            if out.contains_key(&k) {
+                out.insert(k, v);
+            }
+        }
+        out
+    }
+
+    fn scan(&mut self) {
+        let dir = home("XDG_DATA_HOME", ".local/share").join("extensions");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(&dir).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.join("extension.toml").exists()).collect()).unwrap_or_default();
+        found.sort();
+        for gone in self.exts.iter_mut().filter(|e| !found.contains(&e.dir)) {
+            stop(&self.desk, gone);
+        }
+        self.exts.retain(|e| found.contains(&e.dir));
+        for dir in found {
+            let stamp = ext::changed(&dir);
+            match self.exts.iter().position(|e| e.dir == dir) {
+                Some(i) if self.exts[i].stamp == stamp => continue,
+                Some(i) => {
+                    let old = &mut self.exts[i];
+                    stop(&self.desk, old);
+                    old.stamp = stamp;
+                    old.manifest = Manifest::read(&dir);
+                    old.error = None;
+                    eprintln!("reloaded {}", old.id);
+                }
+                None => {
+                    let id = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    let manifest = Manifest::read(&dir);
+                    self.exts.push(Extension { id, dir, manifest, stamp, script: None, overlay: None, parent: None, error: None, next: None, last: None, in_sight: false, spent: Duration::ZERO, frames: 0, cost: (0.0, 0) });
+                }
+            }
+        }
+    }
+
+    /// Starts, stops and places every extension to match the settings and the desktop.
+    fn arrange(&mut self) {
+        for i in 0..self.exts.len() {
+            let e = &self.exts[i];
+            let on = self.is_on(&e.id) && e.error.is_none() && self.missing(e).is_empty();
+            let Ok(m) = e.manifest.clone() else { continue };
+            let set = self.settings(e);
+            if !on {
+                stop(&self.desk, &mut self.exts[i]);
+                continue;
+            }
+            if e.script.is_none() {
+                let cache = home("XDG_CACHE_HOME", ".cache");
+                let r = Script::load(&e.dir, &m, set.clone(), self.conf(&e.id, "saved"), cache);
+                let e = &mut self.exts[i];
+                match r {
+                    Ok(s) => e.script = Some(s),
+                    Err(why) => {
+                        fail(&self.desk, e, why);
+                        continue;
+                    }
+                }
+            }
+            if let Err(why) = self.place(i, &m, &set) {
+                fail(&self.desk, &mut self.exts[i], why.to_string());
+            }
+        }
+    }
+
+    fn place(&mut self, i: usize, m: &Manifest, set: &Map<String, Json>) -> Res<()> {
+        let num = |k: &str| set[k].as_f64().unwrap_or(0.0);
+        let stick = set["_stick"] == true;
+        let own: Vec<Window> = self.exts.iter().filter_map(|e| e.overlay.as_ref().map(|o| o.win)).collect();
+        let e = &mut self.exts[i];
+        let home = if stick { self.window.and_then(|w| self.desk.place(w)) } else { Some(self.desk.main_monitor()) };
+        let Some(home) = home else {
+            // nothing to stick to
+            if let Some(o) = e.overlay.take() {
+                o.close(&self.desk);
+            }
+            e.in_sight = false;
+            return Ok(());
+        };
+        let scale = num("_scale").clamp(0.25, 4.0);
+        let size = ((m.window.width as f64 * scale).round() as i32, (m.window.height as f64 * scale).round() as i32);
+        let parent = if stick { self.window } else { None };
+        if e.overlay.as_ref().is_some_and(|o| o.size != size) || e.parent != parent {
+            if let Some(o) = e.overlay.take() {
+                o.close(&self.desk);
+            }
+        }
+        if e.overlay.is_none() {
+            e.overlay = Some(Overlay::new(&self.desk, &m.name, size, parent, m.window.clicks)?);
+            e.parent = parent;
+        }
+        let o = e.overlay.as_mut().unwrap();
+        let anchor = set["_anchor"].as_str().unwrap_or("");
+        let x = if anchor.ends_with("left") { home.0 } else if anchor.ends_with("right") { home.0 + home.2 - size.0 } else { home.0 + (home.2 - size.0) / 2 };
+        let y = if anchor.starts_with("top") { home.1 } else if anchor.starts_with("bottom") { home.1 + home.3 - size.1 } else { home.1 + (home.3 - size.1) / 2 };
+        let at = (x + num("_x") as i32, y + num("_y") as i32);
+        o.move_to(&self.desk, at)?;
+        let (shown, covered) = self.desk.sight(parent, &own, (at.0, at.1, size.0, size.1));
+        o.show(&self.desk, shown)?;
+        let sight = shown && !covered;
+        if sight && !e.in_sight {
+            e.next = Some(Instant::now());
+        }
+        e.in_sight = sight;
+        Ok(())
+    }
+
+    fn world(&self, now: Instant) -> World {
+        let b = &self.tap.beat;
+        let mut w = World { beat: b.count(now), bpm: b.bpm(), sure: b.sure, loudness: b.loudness, quiet: self.quiet.is_some(), ..World::default() };
+        if let Some(p) = &self.player {
+            w.has_player = true;
+            w.song = p.song.clone();
+            w.playing = p.clock.playing;
+            w.position = p.clock.at(now);
+        }
+        w
+    }
+
+    /// Tells every script about something and has it draw again.
+    fn announce(&mut self, name: &str) {
+        let world = self.world(Instant::now());
+        for e in &mut self.exts {
+            let Some(s) = &e.script else { continue };
+            s.set_world(world.clone());
+            if let Err(why) = s.event(name, ()) {
+                fail(&self.desk, e, why);
+                continue;
+            }
+            e.next = Some(Instant::now());
+        }
+    }
+
+    fn draw(&mut self) {
+        let now = Instant::now();
+        if !self.exts.iter().any(|e| e.in_sight && e.next.is_some_and(|t| t <= now)) {
+            return;
+        }
+        let world = self.world(now);
+        for i in 0..self.exts.len() {
+            let e = &self.exts[i];
+            if !e.in_sight || !e.next.is_some_and(|t| t <= now) {
+                continue;
+            }
+            let scale = self.settings(e)["_scale"].as_f64().unwrap_or(1.0).clamp(0.25, 4.0);
+            let e = &mut self.exts[i];
+            let (Some(s), Some(o), Ok(m)) = (&e.script, &mut e.overlay, &e.manifest) else { continue };
+            let gap = Duration::from_secs_f64(1.0 / if world.quiet { m.window.fps.min(5.0) } else { m.window.fps });
+            if let Some(soon) = e.last.map(|l| l + gap).filter(|t| *t > now + Duration::from_millis(1)) {
+                e.next = Some(soon);
+                continue;
+            }
+            let began = ext::cpu_time();
+            s.set_world(world.clone());
+            let r = s.frame().and_then(|(items, next)| {
+                o.paint(&self.desk, items, scale, &mut s.pictures(), false).map_err(|e| e.to_string())?;
+                Ok(next)
+            });
+            e.spent += ext::cpu_time() - began;
+            e.frames += 1;
+            e.last = Some(now);
+            match r {
+                // paused music means nothing moves until something happens
+                Ok(next) => e.next = next.filter(|_| world.playing).map(|n| now + Duration::from_secs_f64(n.clamp(0.0, 3600.0)).max(gap)),
+                Err(why) => fail(&self.desk, e, why),
+            }
+        }
+    }
+
+    /// Carries out what scripts asked for and stores what they saved.
+    fn serve(&mut self) {
+        for i in 0..self.exts.len() {
+            let e = &mut self.exts[i];
+            let Some(s) = &e.script else { continue };
+            let (asks, saved) = (s.asks(), s.saved());
+            if s.pictures().waiting() {
+                let done = s.pictures().collect();
+                match done {
+                    Ok(true) => e.next = Some(Instant::now()),
+                    Ok(false) => {}
+                    Err(why) => {
+                        fail(&self.desk, e, why);
+                        continue;
+                    }
+                }
+            }
+            if let Some(v) = saved {
+                let id = e.id.clone();
+                self.config["extensions"][id]["saved"] = Json::Object(v);
+                self.config_dirty = true;
+            }
+            if let Some(p) = &self.player {
+                for a in asks.into_iter().take(3) {
+                    match a {
+                        Ask::Press(b) => mpris::press(&self.bus, p, b),
+                        Ask::Seek(to) => mpris::seek(&self.bus, p, to),
+                    }
+                }
+            }
+        }
+    }
+
+    fn set(&mut self, id: &str, key: &str, v: Json) {
+        let Some(i) = self.exts.iter().position(|e| e.id == id) else { return };
+        let Ok(m) = self.exts[i].manifest.clone() else { return };
+        let number = |lo: f64, hi: f64| v.as_f64().filter(|n| n.is_finite()).map(|n| json!(if hi > lo { n.clamp(lo, hi) } else { n }));
+        match key {
+            // switching on is also the yes to what it asks for, the window shows the list first
+            "on" => {
+                self.config["extensions"][id]["on"] = json!(v == true);
+                if v == true {
+                    self.config["extensions"][id]["allowed"] = json!(m.permissions);
+                }
+                self.exts[i].error = None;
+            }
+            _ => {
+                let clean = if let Some(p) = PLACE.iter().find(|p| p.0 == key) {
+                    number(p.1, p.2)
+                } else if key == "_anchor" {
+                    v.as_str().filter(|a| ANCHORS.contains(a)).map(|a| json!(a))
+                } else if key == "_stick" {
+                    v.as_bool().map(|b| json!(b))
+                } else {
+                    m.setting.iter().find(|s| s.key == key).and_then(|s| match s.kind.as_str() {
+                        "number" => number(s.min, s.max),
+                        "toggle" => v.as_bool().map(|b| json!(b)),
+                        "choice" => v.as_str().filter(|o| s.options.iter().any(|x| x == o)).map(|o| json!(o)),
+                        _ => v.as_str().filter(|f| f.is_empty() || f.starts_with('/')).map(|f| json!(f)),
+                    })
+                };
+                let Some(clean) = clean else { return };
+                self.config["extensions"][id]["set"][key] = clean;
+                let set = self.settings(&self.exts[i]);
+                let e = &mut self.exts[i];
+                if e.error.take().is_some() {
+                    stop(&self.desk, e); // a new setting is worth a new try
+                } else if let Some(s) = &e.script {
+                    s.set_settings(set);
+                    if let Err(why) = s.event("on_setting", key) {
+                        fail(&self.desk, e, why);
+                    }
+                    e.next = Some(Instant::now());
+                }
+            }
+        }
+        self.config_dirty = true;
+        self.arrange();
+    }
+
+    fn save(&mut self) {
+        if !std::mem::take(&mut self.config_dirty) {
+            return;
+        }
+        let file = home("XDG_CONFIG_HOME", ".config").join("config.json");
+        let part = file.with_extension("part");
+        let r = std::fs::create_dir_all(file.parent().unwrap())
+            .and_then(|_| std::fs::write(&part, serde_json::to_string_pretty(&self.config).unwrap_or_default()))
+            .and_then(|_| std::fs::rename(&part, &file));
+        if let Err(e) = r {
+            eprintln!("could not save the settings: {e}");
+        }
+    }
+
+    /// Live numbers for the settings window.
+    fn report(&mut self, now: Instant) -> String {
+        let spent = proc_ticks(std::process::id()) + self.tap.pid().map_or(0, proc_ticks);
+        let dt = now.duration_since(self.usage.0).as_secs_f64();
+        if dt >= 0.9 {
+            self.usage = (now, spent, (spent.saturating_sub(self.usage.1)) as f64 / dt); // 100 ticks a second, so this is percent of a core
+        }
+        let exts: Vec<Json> = self
+            .exts
+            .iter()
+            .map(|e| {
+                let mut v = json!({"id": e.id, "on": self.is_on(&e.id), "error": e.error, "cpu": e.cost.0, "fps": e.cost.1, "in_sight": e.in_sight, "values": self.settings(e), "missing": self.missing(e)});
+                match &e.manifest {
+                    Ok(m) => {
+                        v["name"] = json!(m.name);
+                        v["about"] = json!(format!("{} By {}, {}.", m.description, m.author, m.license));
+                        v["settings"] = json!(m.setting);
+                    }
+                    Err(why) => {
+                        v["name"] = json!(e.id);
+                        v["error"] = json!(why);
+                    }
+                }
+                v
+            })
+            .collect();
+        let player = self.player.as_ref().map(|p| {
+            json!({"name": p.name, "title": p.song.title, "artist": p.song.artist, "playing": p.clock.playing, "position": p.clock.at(now), "reported": p.clock.trusted})
+        });
+        let b = &self.tap.beat;
+        json!({"player": player, "quiet": self.quiet, "cpu": self.usage.2, "memory": resident(std::process::id()) + self.tap.pid().map_or(0.0, resident),
+            "beat": {"bpm": b.bpm(), "sure": b.sure, "count": b.count(now), "loudness": b.loudness}, "extensions": exts})
+        .to_string()
+    }
+}
+
+/// Memory of its own in MB, leaving out libraries shared with other programs.
+fn resident(pid: u32) -> f64 {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/statm")).unwrap_or_default();
+    let n: Vec<f64> = s.split(' ').filter_map(|x| x.parse().ok()).collect();
+    if n.len() > 2 { (n[1] - n[2]) * 4096.0 / 1e6 } else { 0.0 }
+}
+
+fn proc_ticks(pid: u32) -> u64 {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let f: Vec<&str> = s.rsplit(')').next().unwrap_or("").split_whitespace().collect();
+    [11, 12].iter().filter_map(|&i| f.get(i)?.parse::<u64>().ok()).sum()
+}
+
+fn stop(d: &Desktop, e: &mut Extension) {
+    e.script = None;
+    e.next = None;
+    e.in_sight = false;
+    e.cost = (0.0, 0);
+    if let Some(o) = e.overlay.take() {
+        o.close(d);
+    }
+}
+fn fail(d: &Desktop, e: &mut Extension, why: String) {
+    eprintln!("{} was switched off: {why}", e.id);
+    stop(d, e);
+    e.error = Some(why);
+}
+
+/// Blender or a game, by the names of running programs.
+fn heavy_program() -> Option<String> {
+    for p in std::fs::read_dir("/proc").ok()?.flatten() {
+        if !p.file_name().to_string_lossy().starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
+        let name = std::fs::read_to_string(p.path().join("comm")).unwrap_or_default();
+        let name = name.trim();
+        if name == "blender" {
+            return Some("Blender".into());
+        }
+        // Steam starts every game under this helper
+        if name == "reaper" && std::fs::read(p.path().join("cmdline")).is_ok_and(|c| String::from_utf8_lossy(&c).contains("SteamLaunch")) {
+            return Some("a game".into());
+        }
+        if name.starts_with("gamescope") || name.starts_with("BeamNG") {
+            return Some("a game".into());
+        }
+    }
+    None
+}
+
+fn open_window() {
+    let exe = std::env::current_exe().map(|p| p.with_file_name("spicerack-window")).unwrap_or_else(|_| "spicerack-window".into());
+    match std::process::Command::new(exe).spawn() {
+        Ok(mut c) => {
+            std::thread::spawn(move || c.wait());
+        }
+        Err(e) => eprintln!("could not open the settings window: {e}"),
+    }
+}
+
+/// The settings service and the tray icon, both on the message bus.
+fn publish(bus: &LocalConnection, shared: &Arc<Mutex<Shared>>) -> Res<()> {
+    let mut cr = Crossroads::new();
+    let order = |s: &Arc<Mutex<Shared>>, o: Order| s.lock().unwrap().orders.push(o);
+    let s = shared.clone();
+    let control = cr.register(NAME, move |b| {
+        let a = s.clone();
+        b.method("State", (), ("json",), move |_, _: &mut (), (): ()| {
+            let mut s = a.lock().unwrap();
+            s.asked = Some(Instant::now());
+            Ok((s.state.clone(),))
+        });
+        let a = s.clone();
+        b.method("Set", ("extension", "key", "json"), (), move |_, _: &mut (), (e, k, v): (String, String, String)| {
+            let v = serde_json::from_str(&v).map_err(|e| dbus::MethodErr::invalid_arg(&e.to_string()))?;
+            order(&a, Order::Set(e, k, v));
+            Ok(())
+        });
+        let a = s.clone();
+        b.method("Open", (), (), move |_, _: &mut (), (): ()| Ok(order(&a, Order::Open)));
+        let a = s.clone();
+        b.method("Quit", (), (), move |_, _: &mut (), (): ()| Ok(order(&a, Order::Quit)));
+    });
+    cr.insert("/", &[control], ());
+
+    let icon = image::load_from_memory(include_bytes!("../assets/icon.png"))?.to_rgba8();
+    let argb: Vec<u8> = icon.pixels().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
+    let pixmap = vec![(icon.width() as i32, icon.height() as i32, argb)];
+    let s = shared.clone();
+    let tray = cr.register("org.kde.StatusNotifierItem", move |b| {
+        for (k, v) in [("Category", "ApplicationStatus"), ("Id", "spicerack"), ("Title", "SpiceRack"), ("Status", "Active"), ("IconName", "")] {
+            b.property::<String, _>(k).get(move |_, _| Ok(v.to_string()));
+        }
+        b.property::<Vec<(i32, i32, Vec<u8>)>, _>("IconPixmap").get(move |_, _| Ok(pixmap.clone()));
+        b.property::<bool, _>("ItemIsMenu").get(|_, _| Ok(false));
+        for m in ["Activate", "SecondaryActivate", "ContextMenu"] {
+            let a = s.clone();
+            b.method(m, ("x", "y"), (), move |_, _: &mut (), _: (i32, i32)| Ok(order(&a, Order::Open)));
+        }
+    });
+    cr.insert("/StatusNotifierItem", &[tray], ());
+    bus.start_receive(MatchRule::new_method_call(), Box::new(move |m, c| {
+        let _ = cr.handle_message(m, c);
+        true
+    }));
+    Ok(())
+}
+
+fn join_tray(bus: &LocalConnection) {
+    let me = bus.unique_name().to_string();
+    let m = dbus::Message::call_with_args("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem", (me,));
+    let _ = bus.send(m);
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("SpiceRack stopped: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Res<()> {
+    let bus = LocalConnection::new_session()?;
+    let first = bus.request_name(NAME, false, false, true)?;
+    if first != dbus::blocking::stdintf::org_freedesktop_dbus::RequestNameReply::PrimaryOwner {
+        // already running: show its window
+        let _: Result<(), _> = bus.with_proxy(NAME, "/", TICK).method_call(NAME, "Open", ());
+        return Ok(());
+    }
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    publish(&bus, &shared)?;
+    join_tray(&bus);
+
+    // what the players say, kept for the main loop
+    #[derive(Default)]
+    struct News {
+        changed: bool,
+        seeks: Vec<(String, f64, Instant)>,
+        tray: bool,
+    }
+    let news = Rc::new(RefCell::new(News::default()));
+    for (iface, member) in [("org.freedesktop.DBus.Properties", "PropertiesChanged"), ("org.mpris.MediaPlayer2.Player", "Seeked"), ("org.freedesktop.DBus", "NameOwnerChanged")] {
+        let mut r = MatchRule::new_signal(iface, member);
+        if member != "NameOwnerChanged" {
+            r = r.with_path("/org/mpris/MediaPlayer2");
+        }
+        bus.add_match_no_cb(&r.match_str())?;
+        let n = news.clone();
+        bus.start_receive(r, Box::new(move |m, _| {
+            let mut n = n.borrow_mut();
+            match member {
+                "Seeked" => {
+                    if let (Some(at), Some(who)) = (m.get1::<i64>(), m.sender()) {
+                        n.seeks.push((who.to_string(), at as f64 / 1e6, Instant::now()));
+                    }
+                }
+                "NameOwnerChanged" => {
+                    let name: String = m.get1().unwrap_or_default();
+                    n.changed |= name.starts_with("org.mpris.");
+                    n.tray |= name == "org.kde.StatusNotifierWatcher";
+                }
+                _ => n.changed = true,
+            }
+            true
+        }));
+    }
+
+    let config = match std::fs::read_to_string(home("XDG_CONFIG_HOME", ".config").join("config.json")) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("the settings file is damaged: {e}"))?,
+        Err(_) => json!({}),
+    };
+    let now = Instant::now();
+    let mut h = Host { player: mpris::refresh(&bus, None), bus, desk: Desktop::open()?, shared, config, config_dirty: false, window: None, tap: audio::Tap::new(), exts: vec![], quiet: heavy_program(), usage: (now, 0, 0.0) };
+    let (mut tick, mut slow, mut recheck) = (now, now, None::<Instant>);
+    let mut look = true;
+
+    loop {
+        // 1. the message bus
+        while h.bus.process(Duration::ZERO)? {}
+        let n = std::mem::take(&mut *news.borrow_mut());
+        if n.tray {
+            join_tray(&h.bus);
+        }
+        if n.changed || !n.seeks.is_empty() {
+            let before = h.player.as_ref().map(|p| (p.song.clone(), p.clock.playing, p.name.clone()));
+            h.player = mpris::refresh(&h.bus, h.player.take());
+            if let Some(p) = &mut h.player {
+                for (who, at, when) in &n.seeks {
+                    if *who == p.owner {
+                        p.clock.set(*at, *when);
+                    }
+                }
+            }
+            let after = h.player.as_ref().map(|p| (p.song.clone(), p.clock.playing, p.name.clone()));
+            if before.as_ref().map(|b| &b.2) != after.as_ref().map(|a| &a.2) {
+                look = true;
+            }
+            if before.as_ref().map(|b| &b.0) != after.as_ref().map(|a| &a.0) {
+                h.announce("on_song");
+            }
+            if before.map(|b| b.1) != after.map(|a| a.1) {
+                h.announce("on_play");
+                tick = Instant::now();
+            }
+            if !n.seeks.is_empty() {
+                h.announce("on_seek");
+            }
+            // players can report the old song's position for a moment
+            recheck = Some(Instant::now() + Duration::from_millis(400));
+        }
+        let orders = std::mem::take(&mut h.shared.lock().unwrap().orders);
+        for o in orders {
+            match o {
+                Order::Set(e, k, v) => h.set(&e, &k, v),
+                Order::Open => open_window(),
+                Order::Quit => {
+                    h.save();
+                    return Ok(());
+                }
+            }
+            tick = Instant::now();
+        }
+
+        // 2. the desktop
+        while let Some(ev) = h.desk.conn.poll_for_event()? {
+            match ev {
+                Event::Expose(e) => {
+                    if let Some(o) = h.exts.iter().filter_map(|x| x.overlay.as_ref()).find(|o| o.win == e.window) {
+                        o.expose(&h.desk)?;
+                    }
+                }
+                Event::ButtonPress(b) if b.detail == 1 => {
+                    let Some(i) = h.exts.iter().position(|x| x.overlay.as_ref().is_some_and(|o| o.win == b.event)) else { continue };
+                    let scale = h.settings(&h.exts[i])["_scale"].as_f64().unwrap_or(1.0);
+                    let world = h.world(Instant::now());
+                    let e = &mut h.exts[i];
+                    if let Some(s) = &e.script {
+                        s.set_world(world);
+                        if let Err(why) = s.event("on_click", (b.event_x as f64 / scale, b.event_y as f64 / scale)) {
+                            fail(&h.desk, e, why);
+                        }
+                        e.next = Some(Instant::now());
+                    }
+                }
+                Event::ConfigureNotify(c) if Some(c.window) == h.window => look = true,
+                Event::DestroyNotify(d) if Some(d.window) == h.window => {
+                    h.window = None;
+                    look = true;
+                }
+                Event::PropertyNotify(p) => {
+                    let a = &h.desk.atoms;
+                    look |= [a._NET_CLIENT_LIST_STACKING, a._NET_CURRENT_DESKTOP, a._NET_WM_STATE].contains(&p.atom);
+                }
+                Event::Error(e) => eprintln!("the desktop refused something: {e:?}"),
+                _ => {}
+            }
+        }
+
+        // 3. sound
+        while let Some(fd) = h.tap.fd() {
+            let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut p, 1, 0) } < 1 || !h.tap.read() {
+                break;
+            }
+        }
+
+        // 4. the clock
+        let now = Instant::now();
+        if recheck.is_some_and(|t| t <= now) {
+            recheck = None;
+            if let Some(p) = &mut h.player {
+                mpris::position(&h.bus, p);
+            }
+        }
+        if now >= tick {
+            tick = now + TICK;
+            h.scan();
+            if now >= slow {
+                slow = now + 5 * TICK;
+                let q = heavy_program();
+                if q != h.quiet {
+                    eprintln!("quiet mode: {}", q.as_deref().unwrap_or("off"));
+                    h.quiet = q;
+                    h.announce("on_quiet");
+                }
+                if let Some(p) = h.player.as_mut().filter(|p| p.clock.playing) {
+                    mpris::position(&h.bus, p);
+                }
+            }
+            for e in &mut h.exts {
+                e.cost = (e.spent.as_secs_f64() * 100.0, e.frames);
+                (e.spent, e.frames) = (Duration::ZERO, 0);
+            }
+            if h.window.is_none() && h.player.is_some() {
+                look = true;
+            }
+            h.save();
+            if h.shared.lock().unwrap().asked.is_some_and(|t| t.elapsed() < 5 * TICK) || h.shared.lock().unwrap().state.is_empty() {
+                let s = h.report(now);
+                h.shared.lock().unwrap().state = s;
+            }
+            if h.exts.iter().any(|e| e.script.is_none() && e.error.is_none() && h.is_on(&e.id)) {
+                look = true;
+            }
+        }
+        if look {
+            look = false;
+            h.window = h.player.as_ref().and_then(|p| h.desk.player_window(&p.name, p.pid));
+            h.arrange();
+        }
+        let wants_sound = h.exts.iter().any(|e| e.in_sight && e.script.is_some() && e.manifest.as_ref().is_ok_and(|m| m.permissions.iter().any(|p| p == "sound")));
+        let who = h.player.as_ref().filter(|p| wants_sound && p.clock.playing).map(|p| (p.name.clone(), p.pid));
+        h.tap.tend(who.as_ref().map(|(n, p)| (n.as_str(), *p)));
+
+        // 5. drawing
+        h.draw();
+        h.serve();
+        h.desk.conn.flush()?;
+
+        // 6. sleep until something happens
+        let busy = h.tap.connecting() || h.exts.iter().any(|e| e.script.as_ref().is_some_and(|s| s.pictures().waiting()));
+        let mut until = if busy { tick.min(now + Duration::from_millis(100)) } else { tick };
+        until = h.exts.iter().filter(|e| e.in_sight).filter_map(|e| e.next).chain(recheck).fold(until, Instant::min);
+        let ms = until.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32;
+        let fd = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut fds = vec![fd(h.bus.channel().watch().fd), fd(h.desk.conn.stream().as_raw_fd())];
+        fds.extend(h.tap.fd().map(fd));
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+    }
+}

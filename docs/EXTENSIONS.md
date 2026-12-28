@@ -1,0 +1,66 @@
+# Writing a SpiceRack extension
+
+An extension is one folder with `extension.toml`, `main.luau` and its pictures. Put it (or a link to it) in
+`~/.local/share/spicerack/extensions/`. Saving a file reloads it. See `extensions/cat` for a complete one.
+
+## extension.toml
+
+```toml
+name = "Cat"
+author = "You"
+license = "Apache-2.0"
+description = "One sentence."   # optional
+api = 1
+permissions = ["sound"]         # optional, the person has to say yes
+
+[window]
+width = 180                     # 16 to 2000
+height = 180
+fps = 30                        # the most it may draw, 30 is the limit
+clicks = false                  # true: gets clicks. false: clicks go through to the player
+anchor = "bottom-right"         # top-left, top, top-right, center, bottom-left, bottom, bottom-right
+x = 0
+y = 0
+
+[[setting]]                     # any number of these
+key = "early"
+label = "Dance earlier"
+kind = "number"                 # number (min, max, step), toggle, choice (options), file
+default = 0
+min = -500
+max = 500
+step = 10
+```
+
+Every extension also gets spot, size and "stick to the player" settings from SpiceRack.
+
+## main.luau
+
+`on_frame()` draws the whole picture and returns the seconds until it wants to draw again, or nothing to wait
+for the next event. SpiceRack compares the drawing with the last one and repaints only what differs.
+Nothing is called for drawing while the music is paused or the window is out of sight.
+
+Optional events: `on_song()`, `on_play()`, `on_seek()`, `on_quiet()`, `on_setting(key)`, `on_click(x, y)`.
+A frame is drawn after each.
+
+| Function | What it does |
+|---|---|
+| `sr.width`, `sr.height` | size of the drawing area |
+| `sr.song()` | `{id, title, artist, album, length}`, or nil without a player |
+| `sr.playing()`, `sr.position()` | true/false, seconds |
+| `sr.play_pause()`, `sr.next()`, `sr.previous()`, `sr.seek(seconds)` | control the player |
+| `sr.beat()` | `{count, bpm, sure, loudness}`. `count` grows by 1 each beat, with a fraction. Needs `sound` |
+| `sr.quiet()` | true while Blender or a game runs: 5 frames a second, leave out effects |
+| `sr.box(x, y, w, h, color, radius)` | filled box. Colors are `#rrggbb` or `#rrggbbaa` |
+| `sr.text(text, x, y, {size, width, color, bold, align})` | one line, cut with "…" at `width` |
+| `sr.load(file, {frames, green})` | a picture from the folder (`frames` side by side), or a video or GIF picked in a `file` setting |
+| `sr.picture_size(picture)` | frames, width, height. 0 frames while a video is being prepared |
+| `sr.picture(picture, x, y, w, h, {frame, alpha})` | draws one frame, counted from 0 |
+| `sr.setting(key)` | the current value of a setting |
+| `sr.save_value(key, value)`, `sr.load_value(key)` | keeps small values between runs |
+
+## Limits
+
+Each call gets 10 ms of processor time (300 ms at start) and each extension 16 MB for its script. Over the limit,
+or on any error, the extension is switched off and the reason is shown in the window. The others keep running.
+There is no access to the internet, files or programs.
