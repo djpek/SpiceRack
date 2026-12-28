@@ -20,6 +20,7 @@ x11rb::atom_manager! {
         _NET_CLIENT_LIST_STACKING, _NET_WM_STATE, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_BELOW,
         _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_STATE_SKIP_PAGER, _NET_WM_STATE_STICKY,
         _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_UTILITY, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_USER_TIME,
+        _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_MAXIMIZED_HORZ, _NET_FRAME_EXTENTS,
         _NET_WM_STATE_FULLSCREEN, WM_PROTOCOLS, WM_DELETE_WINDOW,
     }
 }
@@ -81,6 +82,27 @@ impl Desktop {
         Some(w)
     }
 
+    /// Height of the title bar above a window's content.
+    pub fn title_bar(&self, w: Window) -> i32 {
+        self.numbers(w, self.atoms._NET_FRAME_EXTENTS).get(2).map_or(0, |&t| t.min(200) as i32)
+    }
+    pub fn maximized(&self, w: Window) -> bool {
+        let s = self.numbers(w, self.atoms._NET_WM_STATE);
+        s.contains(&self.atoms._NET_WM_STATE_MAXIMIZED_HORZ) || s.contains(&self.atoms._NET_WM_STATE_FULLSCREEN)
+    }
+    pub fn maximize(&self, w: Window, on: bool) -> Res<()> {
+        let a = &self.atoms;
+        let data = [on as u32, a._NET_WM_STATE_MAXIMIZED_HORZ, a._NET_WM_STATE_MAXIMIZED_VERT, 2, 0];
+        let m = ClientMessageEvent::new(32, w, a._NET_WM_STATE, data);
+        self.conn.send_event(false, self.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, m)?;
+        Ok(())
+    }
+    /// Asks the window manager to give another program's window this place.
+    pub fn reshape(&self, w: Window, (x, y, wide, high): Px) -> Res<()> {
+        self.conn.configure_window(w, &ConfigureWindowAux::new().x(x).y(y).width(wide.max(1) as u32).height(high.max(1) as u32))?;
+        Ok(())
+    }
+
     pub fn hidden(&self, w: Window) -> bool {
         let desk = self.numbers(w, self.atoms._NET_WM_DESKTOP);
         let now = self.numbers(self.root, self.atoms._NET_CURRENT_DESKTOP);
@@ -120,16 +142,33 @@ fn covers(w: Px, a: Px) -> bool {
     w.0 <= a.0 && w.1 <= a.1 && w.0 + w.2 >= a.0 + a.2 && w.1 + w.3 >= a.1 + a.3
 }
 
+/// Where a player has to be so that a panel this wide fits next to it on the monitor, or nothing if it does already.
+pub fn make_room(player: Px, panel: i32, right: bool, monitor: Px) -> Option<Px> {
+    const LEAST: i32 = 800;
+    let (x, y, w, h) = player;
+    let (from, to) = if right { (monitor.0, monitor.0 + monitor.2 - panel) } else { (monitor.0 + panel, monitor.0 + monitor.2) };
+    if x >= from && x + w <= to {
+        return None;
+    }
+    // first narrower, then moved over when that would get too small
+    let (mut left, mut end) = (x.max(from), (x + w).min(to));
+    if end - left < LEAST.min(w) {
+        if right { left = (end - LEAST.min(w)).max(from) } else { end = (left + LEAST.min(w)).min(to) }
+    }
+    Some((left, y, end - left, h))
+}
+
 /// A drawing that repaints only what changed.
 pub struct Canvas {
     pub surface: ImageSurface,
     drawn: Vec<Item>,
     fresh: bool,
+    words: Words,
 }
 
 impl Canvas {
     pub fn new(surface: ImageSurface) -> Self {
-        Canvas { surface, drawn: vec![], fresh: true }
+        Canvas { surface, drawn: vec![], fresh: true, words: Words::default() }
     }
 
     /// Gives the areas that were repainted.
@@ -156,14 +195,15 @@ impl Canvas {
             cr.set_operator(Operator::Over);
             cr.scale(scale, scale);
             let area = Rect { x: x as f64 / scale, y: y as f64 / scale, w: w as f64 / scale, h: h as f64 / scale };
-            for it in items.iter().filter(|i| i.at.touches(area)) {
-                draw(&cr, it, scale, pics)?;
+            for it in items.iter().filter(|i| i.area().touches(area)) {
+                draw(&cr, it, scale, pics, &mut self.words)?;
             }
             cr.restore()?;
             done.push((x, y, w, h));
         }
         drop(cr);
         self.surface.flush();
+        self.words.tidy();
         self.drawn = items;
         Ok(done)
     }
@@ -329,7 +369,78 @@ impl Drop for Overlay {
     }
 }
 
-fn round(cr: &Context, Rect { x, y, w, h }: Rect, radius: f64) {
+/// Text drawn once as a stencil and reused while it moves, changes color or glows.
+#[derive(Default)]
+struct Words {
+    all: std::collections::HashMap<(String, u64, bool, u8, i32, i32), (ImageSurface, f64, u32)>,
+    turn: u32,
+}
+
+impl Words {
+    /// The stencil, the margin around it and the width of the text. `blur` in pixels.
+    fn get(&mut self, text: &str, size: f64, bold: bool, align: u8, width: i32, blur: i32) -> Result<(ImageSurface, f64, f64), cairo::Error> {
+        let pad = blur * 3 + 2;
+        let key = (text.to_string(), size.to_bits(), bold, align, width, blur);
+        if let Some(k) = self.all.get_mut(&key) {
+            k.2 = self.turn;
+            return Ok((k.0.clone(), pad as f64, k.1));
+        }
+        let height = (size * 1.5).ceil() as i32;
+        let mut s = ImageSurface::create(Format::A8, width.clamp(1, 8000) + 2 * pad, height + 2 * pad)?;
+        let cr = Context::new(&s)?;
+        let l = pangocairo::functions::create_layout(&cr);
+        l.set_font_description(Some(&crate::ext::font(size, bold)));
+        l.set_width(width * pango::SCALE);
+        l.set_ellipsize(pango::EllipsizeMode::End);
+        l.set_single_paragraph_mode(true);
+        l.set_alignment([pango::Alignment::Left, pango::Alignment::Center, pango::Alignment::Right][align as usize % 3]);
+        l.set_text(text);
+        cr.move_to(pad as f64, pad as f64);
+        pangocairo::functions::show_layout(&cr, &l);
+        let wide = l.pixel_size().0 as f64;
+        drop(cr);
+        if blur > 0 {
+            let (w, h, stride) = (s.width() as usize, s.height() as usize, s.stride() as usize);
+            if let Ok(mut px) = s.data() {
+                soften(&mut px, w, h, stride, blur as usize);
+            }
+            s.mark_dirty();
+        }
+        self.all.insert(key, (s.clone(), wide, self.turn));
+        Ok((s, pad as f64, wide))
+    }
+
+    /// Forgets words that have been off the screen for a while.
+    fn tidy(&mut self) {
+        self.turn += 1;
+        if self.all.len() > 200 {
+            let old = self.turn.saturating_sub(40);
+            self.all.retain(|_, v| v.2 >= old);
+        }
+    }
+}
+
+/// Two running averages each way, close to a real blur.
+fn soften(px: &mut [u8], w: usize, h: usize, stride: usize, r: usize) {
+    let mut line = vec![0u8; w.max(h)];
+    let mut pass = |start: usize, step: usize, n: usize, px: &mut [u8]| {
+        for i in 0..n {
+            line[i] = px[start + i * step];
+        }
+        let mut sum: u32 = line[..=r.min(n - 1)].iter().map(|&v| v as u32).sum();
+        for i in 0..n {
+            px[start + i * step] = (sum / (2 * r as u32 + 1)) as u8;
+            sum += line.get(i + r + 1).filter(|_| i + r + 1 < n).copied().unwrap_or(0) as u32;
+            sum -= if i >= r { line[i - r] as u32 } else { 0 };
+        }
+    };
+    for _ in 0..2 {
+        (0..h).for_each(|y| pass(y * stride, 1, w, px));
+        (0..w).for_each(|x| pass(x, stride, h, px));
+    }
+}
+
+pub fn round(cr: &Context, Rect { x, y, w, h }: Rect, radius: f64) {
     let q = radius.clamp(0.0, w.min(h).max(0.0) / 2.0);
     let turn = std::f64::consts::FRAC_PI_2;
     cr.new_path();
@@ -340,7 +451,7 @@ fn round(cr: &Context, Rect { x, y, w, h }: Rect, radius: f64) {
     cr.close_path();
 }
 
-fn draw(cr: &Context, it: &Item, scale: f64, pics: &mut Pictures) -> Result<(), cairo::Error> {
+fn draw(cr: &Context, it: &Item, scale: f64, pics: &mut Pictures, words: &mut Words) -> Result<(), cairo::Error> {
     let [r, g, b, a] = it.color;
     let Rect { x, y, w, h } = it.at;
     cr.save()?;
@@ -390,37 +501,48 @@ fn draw(cr: &Context, it: &Item, scale: f64, pics: &mut Pictures) -> Result<(), 
             }
             cr.fill()?;
         }
-        What::Text { text, size, bold, align, fill, fill_color } => {
-            let l = pangocairo::functions::create_layout(cr);
-            l.set_font_description(Some(&crate::ext::font(*size, *bold)));
-            l.set_width((w * pango::SCALE as f64) as i32);
-            l.set_ellipsize(pango::EllipsizeMode::End);
-            l.set_single_paragraph_mode(true);
-            l.set_alignment([pango::Alignment::Left, pango::Alignment::Center, pango::Alignment::Right][*align as usize % 3]);
-            l.set_text(text);
-            cr.move_to(x, y);
-            cr.set_source_rgba(r, g, b, a);
-            pangocairo::functions::show_layout(cr, &l);
-            if *fill > 0.0 {
-                let ink = l.pixel_extents().1;
-                cr.rectangle(x + ink.x() as f64, y, ink.width() as f64 * fill, h);
-                cr.clip();
+        What::Text { text, size, bold, align, fill, fill_color, soft, blur, glow, zoom } => {
+            let mut stamp = |blur: f64| words.get(text, size * scale, *bold, *align, (w * scale).ceil() as i32, (blur * scale).round() as i32);
+            // from here on in screen pixels, around the left middle
+            let plain = *zoom == 1.0 && *glow <= 0.0 && (*fill <= 0.0 || *fill >= 1.0);
+            cr.identity_matrix();
+            if plain {
+                // on whole pixels, which copies many times faster than between them
+                cr.translate((x * scale).round(), (y * scale).round());
+            } else {
+                cr.translate(x * scale, (y + h / 2.0) * scale);
+                cr.scale(*zoom, *zoom);
+                cr.translate(0.0, -h / 2.0 * scale);
+            }
+            if *glow > 0.0 {
+                let (s, pad, _) = stamp(size * 0.22)?;
                 let [r, g, b, a] = *fill_color;
-                cr.move_to(x, y);
+                cr.set_source_rgba(r, g, b, a * glow);
+                cr.mask_surface(&s, -pad, -pad)?;
+            }
+            let (s, pad, wide) = stamp(*blur)?;
+            if *fill <= 0.0 {
                 cr.set_source_rgba(r, g, b, a);
-                pangocairo::functions::show_layout(cr, &l);
+            } else if *fill >= 1.0 {
+                let [r, g, b, a] = *fill_color;
+                cr.set_source_rgba(r, g, b, a);
+            } else {
+                let edge = soft.max(0.5) * scale;
+                let at = -edge + (wide + 2.0 * edge) * fill;
+                let fade = cairo::LinearGradient::new(at - edge, 0.0, at + edge, 0.0);
+                let [r2, g2, b2, a2] = *fill_color;
+                fade.add_color_stop_rgba(0.0, r2, g2, b2, a2);
+                fade.add_color_stop_rgba(1.0, r, g, b, a);
+                cr.set_source(&fade)?;
             }
+            cr.mask_surface(&s, -pad, -pad)?;
         }
-        What::Picture { id, frame, radius, .. } => {
-            if *radius > 0.0 {
-                round(cr, it.at, *radius);
-                cr.clip();
-            }
+        What::Picture { id, frame, radius, shade, .. } => {
             // drawn in screen pixels, so a scaled frame is copied and not scaled again
             let (px, py) = ((x * scale).round(), (y * scale).round());
             cr.identity_matrix();
             cr.translate(px, py);
-            pics.draw(cr, *id, *frame, (w * scale).round() as i32, (h * scale).round() as i32, a)?;
+            pics.draw(cr, *id, *frame, (w * scale).round() as i32, (h * scale).round() as i32, a, *shade, radius * scale)?;
         }
     }
     cr.restore()
@@ -429,6 +551,26 @@ fn draw(cr: &Context, it: &Item, scale: f64, pics: &mut Pictures) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blur_spreads_without_adding() {
+        let (w, h) = (21, 9);
+        let mut px = vec![0u8; 24 * h];
+        px[4 * 24 + 10] = 250;
+        soften(&mut px, w, h, 24, 1);
+        assert!(px[4 * 24 + 10] < 250 && px[4 * 24 + 9] > 0 && px[4 * 24 + 9] == px[4 * 24 + 11] && px[4 * 24 + 7] == 0);
+        assert!(px.iter().map(|&v| v as u32).sum::<u32>() <= 250);
+    }
+
+    #[test]
+    fn a_player_makes_room_only_when_needed() {
+        let big = (0, 1080, 3440, 1440);
+        assert_eq!(make_room((984, 1402, 1891, 903), 468, true, big), None);
+        let small = (730, 0, 1920, 1080);
+        assert_eq!(make_room((730, 78, 1920, 1002), 468, true, small), Some((730, 78, 1452, 1002)));
+        assert_eq!(make_room((730, 78, 1920, 1002), 468, false, small), Some((1198, 78, 1452, 1002)));
+        assert_eq!(make_room((1750, 78, 900, 800), 468, true, small), Some((1382, 78, 800, 800)));
+    }
 
     #[test]
     fn windows_in_front_are_noticed() {

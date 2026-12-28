@@ -163,7 +163,7 @@ fn extension(win: &gtk::Window, bus: &Rc<Connection>, e: &Json) -> (gtk::Box, Ro
     for s in [
         json!({"key": "_stick", "label": "Stick to the player's window", "kind": "toggle"}),
         json!({"key": "_smooth", "label": "Stay smooth while Blender or a game runs", "kind": "toggle"}),
-        json!({"key": "_anchor", "label": "Spot", "kind": "choice", "options": ["top-left", "top", "top-right", "center", "bottom-left", "bottom", "bottom-right"]}),
+        json!({"key": "_anchor", "label": "Spot", "kind": "choice", "options": ["beside-right", "beside-left", "top-left", "top", "top-right", "center", "bottom-left", "bottom", "bottom-right"]}),
         json!({"key": "_x", "label": "Move right (+) or left (-)", "kind": "number", "min": -4000, "max": 4000, "step": 10}),
         json!({"key": "_y", "label": "Move down (+) or up (-)", "kind": "number", "min": -4000, "max": 4000, "step": 10}),
         json!({"key": "_scale", "label": "Size", "kind": "number", "min": 0.25, "max": 4, "step": 0.05}),

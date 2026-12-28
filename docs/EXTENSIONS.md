@@ -19,7 +19,8 @@ height = 180
 fps = 30                        # the most it may draw, 30 is the limit
 full = false                    # true: may fill the screen with sr.full_screen
 clicks = false                  # true: gets clicks. false: clicks go through to the player
-anchor = "bottom-right"         # top-left, top, top-right, center, bottom-left, bottom, bottom-right
+anchor = "bottom-right"         # beside-right and beside-left: next to the player, as tall as it, which makes
+                                # room when needed. On top of it: top-left, top, top-right, center, bottom-left, bottom, bottom-right
 x = 0
 y = 0
 
@@ -58,11 +59,11 @@ A frame is drawn after each.
 | `sr.quiet()` | true while Blender or a game runs: 5 frames a second, leave out effects. A person can switch this off per extension |
 | `sr.icon(name, x, y, size, color)` | play, pause, next, previous, expand or close |
 | `sr.box(x, y, w, h, color, radius)` | filled box. Colors are `#rrggbb` or `#rrggbbaa` |
-| `sr.text(text, x, y, {size, width, color, bold, align, fill, fill_color})` | one line, cut with "…" at `width`. `fill` from 0 to 1 colors that much of it, for karaoke |
+| `sr.text(text, x, y, {size, width, color, bold, align, fill, fill_color, soft, blur, glow, zoom})` | one line, cut with "…" at `width`. `fill` from 0 to 1 colors that much of it, for karaoke, with an edge `soft` pixels wide. `glow` goes from 0 to 1, `zoom` 1 is normal |
 | `sr.text_width(text, size, bold)` | how wide a text will be |
 | `sr.load(file, {frames, green})` | a picture from the folder (`frames` side by side), or a video or GIF picked in a `file` setting |
 | `sr.picture_size(picture)` | frames, width, height. 0 frames while a video is being prepared |
-| `sr.picture(picture, x, y, w, h, {frame, alpha, radius})` | draws one frame, counted from 0 |
+| `sr.picture(picture, x, y, w, h, {frame, alpha, radius, shade})` | draws one frame, counted from 0. `shade` darkens it |
 | `sr.setting(key)` | the current value of a setting |
 | `sr.save_value(key, value)`, `sr.load_value(key)` | keeps small values between runs |
 

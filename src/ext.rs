@@ -125,8 +125,10 @@ impl Rect {
 pub enum What {
     Box { radius: f64 },
     /// `fill` is how much of it, from the left, has the second color.
-    Text { text: String, size: f64, bold: bool, align: u8, fill: f64, fill_color: [f64; 4] },
-    Picture { id: usize, frame: usize, version: u32, radius: f64 },
+    /// `soft` is how gradual its edge is. `blur` and `glow` are in pixels and 0 to 1, `zoom` grows from the left.
+    Text { text: String, size: f64, bold: bool, align: u8, fill: f64, fill_color: [f64; 4], soft: f64, blur: f64, glow: f64, zoom: f64 },
+    /// `shade` darkens it, from 0 to 1.
+    Picture { id: usize, frame: usize, version: u32, radius: f64, shade: f64 },
     Icon(&'static str),
 }
 const ICONS: [&str; 6] = ["play", "pause", "next", "previous", "expand", "close"];
@@ -137,6 +139,16 @@ pub struct Item {
     pub what: What,
 }
 
+impl Item {
+    /// Everything it touches, with what glows or grows past its place.
+    pub fn area(&self) -> Rect {
+        let Rect { x, y, w, h } = self.at;
+        let What::Text { size, blur, glow, zoom, .. } = &self.what else { return self.at };
+        let out = (blur * 2.0).max(if *glow > 0.0 { size * 0.8 } else { 0.0 }) + h * (zoom - 1.0).max(0.0);
+        Rect { x: x - out, y: y - out, w: w * zoom.max(1.0) + 2.0 * out, h: h + 2.0 * out }
+    }
+}
+
 /// The areas that differ between two drawings.
 pub fn damage(old: &[Item], new: &[Item]) -> Vec<Rect> {
     let mut out: Vec<Rect> = vec![];
@@ -145,7 +157,7 @@ pub fn damage(old: &[Item], new: &[Item]) -> Vec<Rect> {
         if a == b {
             continue;
         }
-        for r in [a, b].into_iter().flatten().map(|x| x.at) {
+        for r in [a, b].into_iter().flatten().map(|x| x.area()) {
             match out.iter().position(|o| o.touches(r)) {
                 Some(k) => out[k] = out[k].union(r),
                 None => out.push(r),
@@ -426,9 +438,13 @@ impl Script {
             let c = color(o.as_ref().map_or(Ok(None), |o| o.get::<Option<String>>("color"))?)?;
             let fill = get("fill")?.unwrap_or(0.0).clamp(0.0, 1.0);
             let fill_color = color(o.as_ref().map_or(Ok(None), |o| o.get::<Option<String>>("fill_color"))?)?;
+            let soft = get("soft")?.unwrap_or(0.0).clamp(0.0, 1000.0);
+            let blur = get("blur")?.unwrap_or(0.0).clamp(0.0, 30.0);
+            let glow = get("glow")?.unwrap_or(0.0).clamp(0.0, 1.0);
+            let zoom = get("zoom")?.unwrap_or(1.0).clamp(0.2, 4.0);
             let text: String = text.chars().take(MAX_TEXT).collect();
             // one line, cut with an ellipsis at the width
-            push(&w, Item { at: Rect { x, y, w: width, h: (size * 1.5).ceil() }, color: c, what: What::Text { text, size, bold, align, fill, fill_color } })
+            push(&w, Item { at: Rect { x, y, w: width, h: (size * 1.5).ceil() }, color: c, what: What::Text { text, size, bold, align, fill, fill_color, soft, blur, glow, zoom } })
         });
 
         // sr.load("cat.png", {frames = 8}) or sr.load(sr.setting("file"), {green = true})
@@ -455,7 +471,8 @@ impl Script {
             let frame = (frame.max(0.0) as usize) % n;
             let radius = o.as_ref().map_or(Ok(None), |o| o.get::<Option<f64>>("radius"))?.unwrap_or(0.0);
             let version = w.pictures.borrow().version(id);
-            push(&w, Item { at: Rect { x, y, w: bw, h }, color: [1.0, 1.0, 1.0, alpha], what: What::Picture { id, frame, version, radius } })
+            let shade = o.as_ref().map_or(Ok(None), |o| o.get::<Option<f64>>("shade"))?.unwrap_or(0.0).clamp(0.0, 1.0);
+            push(&w, Item { at: Rect { x, y, w: bw, h }, color: [1.0, 1.0, 1.0, alpha], what: What::Picture { id, frame, version, radius, shade } })
         });
 
         sr.set_readonly(true);

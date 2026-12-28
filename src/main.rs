@@ -28,13 +28,24 @@ const NAME: &str = "com.djvryt.SpiceRack";
 const TICK: Duration = Duration::from_secs(1);
 /// Placement settings every extension has, next to its own.
 const PLACE: [(&str, f64, f64); 3] = [("_x", -4000.0, 4000.0), ("_y", -4000.0, 4000.0), ("_scale", 0.25, 4.0)];
-const ANCHORS: [&str; 7] = ["top-left", "top", "top-right", "center", "bottom-left", "bottom", "bottom-right"];
+const ANCHORS: [&str; 9] = ["beside-right", "beside-left", "top-left", "top", "top-right", "center", "bottom-left", "bottom", "bottom-right"];
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn home(var: &str, or: &str) -> PathBuf {
     let base = std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute());
     base.unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(or)).join("spicerack")
+}
+
+/// Pixels between the player and a panel beside it.
+const GAP: i32 = 8;
+
+/// A player window that was moved over for a panel.
+struct Room {
+    window: Window,
+    before: window::Px,
+    given: window::Px,
+    maximized: bool,
 }
 
 /// Orders from the settings window and the tray.
@@ -63,6 +74,9 @@ struct Extension {
     was_full: bool,
     /// The size it is drawn at, 1 for as written.
     scale: f64,
+    /// What the script was last told about its size.
+    told: (f64, f64, bool),
+    room: Option<Room>,
     /// Why it was switched off, if it was.
     error: Option<String>,
     next: Option<Instant>,
@@ -81,6 +95,10 @@ struct Host {
     config_dirty: bool,
     player: Option<mpris::Player>,
     window: Option<Window>,
+    /// Where the player's window was seen, and since when.
+    settled: (window::Px, Instant),
+    /// Look at the windows again then.
+    relook: Option<Instant>,
     tap: audio::Tap,
     exts: Vec<Extension>,
     quiet: Option<String>,
@@ -144,7 +162,7 @@ impl Host {
                 None => {
                     let id = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
                     let manifest = Manifest::read(&dir);
-                    self.exts.push(Extension { id, dir, manifest, stamp, script: None, overlay: None, parent: None, full: None, was_full: false, scale: 1.0, error: None, next: None, last: None, in_sight: false, spent: Duration::ZERO, frames: 0, cost: (0.0, 0) });
+                    self.exts.push(Extension { id, dir, manifest, stamp, script: None, overlay: None, parent: None, full: None, was_full: false, scale: 1.0, told: (0.0, 0.0, false), room: None, error: None, next: None, last: None, in_sight: false, spent: Duration::ZERO, frames: 0, cost: (0.0, 0) });
                 }
             }
         }
@@ -158,6 +176,7 @@ impl Host {
             let Ok(m) = e.manifest.clone() else { continue };
             let set = self.settings(e);
             if !on {
+                give_back(&self.desk, &mut self.exts[i]);
                 stop(&self.desk, &mut self.exts[i]);
                 continue;
             }
@@ -197,16 +216,35 @@ impl Host {
             e.in_sight = false;
             return Ok(());
         };
+        let anchor = set["_anchor"].as_str().unwrap_or("");
+        let beside = self.window.filter(|_| stick && full.is_none() && anchor.starts_with("beside"));
+        if home != self.settled.0 && beside.is_some() {
+            self.settled = (home, Instant::now());
+        }
+        let calm = self.settled.1.elapsed() >= Duration::from_millis(600);
+        if beside.is_none() {
+            give_back(&self.desk, e);
+        } else if !calm {
+            self.relook = Some(self.settled.1 + Duration::from_millis(650));
+        }
         let mut scale = num("_scale").clamp(0.25, 4.0);
         if full.is_some() {
             scale = 1.0;
-        } else if stick {
+        } else if stick && beside.is_none() {
             // shrinks to fit a small player window, but stays readable
             let room = |have: i32, off: f64, want: u32| (have as f64 - off.abs()) / want as f64;
             scale = scale.min(room(home.2, num("_x"), m.window.width)).min(room(home.3, num("_y"), m.window.height)).max(0.25);
         }
         e.scale = scale;
-        let size = if full.is_some() { (home.2, home.3) } else { ((m.window.width as f64 * scale).round() as i32, (m.window.height as f64 * scale).round() as i32) };
+        let bar = beside.map_or(0, |w| self.desk.title_bar(w));
+        let wide = (m.window.width as f64 * scale).round() as i32;
+        let size = if full.is_some() {
+            (home.2, home.3)
+        } else if beside.is_some() {
+            // as tall as the player, once that has stopped changing
+            let now = e.overlay.as_ref().map(|o| o.size).filter(|_| !calm);
+            now.unwrap_or((wide, (home.3 + bar).max(100)))
+        } else { ((m.window.width as f64 * scale).round() as i32, (m.window.height as f64 * scale).round() as i32) };
         let parent = if stick && full.is_none() { self.window } else { None };
         if e.overlay.as_ref().is_some_and(|o| o.size != size) || e.parent != parent || e.was_full != full.is_some() {
             if let Some(o) = e.overlay.take() {
@@ -216,20 +254,39 @@ impl Host {
         if e.overlay.is_none() {
             e.overlay = Some(Overlay::new(&self.desk, &m.name, size, if full.is_some() { Kind::Full } else { parent.map_or(Kind::Free, Kind::On) }, m.window.clicks)?);
             e.parent = parent;
-            if e.was_full != full.is_some() {
-                e.was_full = full.is_some();
-                let (w, h) = if e.was_full { (size.0 as f64, size.1 as f64) } else { (m.window.width as f64, m.window.height as f64) };
-                if let Some(s) = &e.script {
-                    s.resize(w, h, e.was_full)?;
-                }
-            }
+            e.was_full = full.is_some();
+            e.next = Some(Instant::now());
+        }
+        let tell = if full.is_some() || beside.is_some() { (size.0 as f64 / scale, size.1 as f64 / scale, full.is_some()) } else { (m.window.width as f64, m.window.height as f64, false) };
+        if let Some(s) = e.script.as_ref().filter(|_| e.told != tell) {
+            s.resize(tell.0, tell.1, tell.2)?;
+            e.told = tell;
             e.next = Some(Instant::now());
         }
         let o = e.overlay.as_mut().unwrap();
-        let anchor = set["_anchor"].as_str().unwrap_or("");
         let x = if anchor.ends_with("left") { home.0 } else if anchor.ends_with("right") { home.0 + home.2 - size.0 } else { home.0 + (home.2 - size.0) / 2 };
         let y = if anchor.starts_with("top") { home.1 } else if anchor.starts_with("bottom") { home.1 + home.3 - size.1 } else { home.1 + (home.3 - size.1) / 2 };
-        let at = if full.is_some() { (home.0, home.1) } else { (x + num("_x") as i32, y + num("_y") as i32) };
+        let at = if full.is_some() {
+            (home.0, home.1)
+        } else if let Some(win) = beside {
+            let right = anchor == "beside-right";
+            let screen = self.desk.monitor(Some(home));
+            let maximized = self.desk.maximized(win);
+            if e.room.as_ref().is_some_and(|r| r.window != win || maximized) {
+                e.room = None;
+            }
+            if calm && e.room.is_none() {
+                if let Some(given) = window::make_room(home, wide + GAP, right, screen) {
+                    if maximized {
+                        self.desk.maximize(win, false)?;
+                    }
+                    self.desk.reshape(win, given)?;
+                    e.room = Some(Room { window: win, before: home, given, maximized });
+                }
+            }
+            let x = if right { (home.0 + home.2 + GAP).min(screen.0 + screen.2 - wide) } else { (home.0 - GAP - wide).max(screen.0) };
+            (x, home.1 - bar)
+        } else { (x + num("_x") as i32, y + num("_y") as i32) };
         o.move_to(&self.desk, at)?;
         let sight = self.desk.sight(parent, o.win, &own, (at.0, at.1, size.0, size.1));
         // a free-standing one stays below other windows by itself and only stops drawing
@@ -501,12 +558,24 @@ fn proc_ticks(pid: u32) -> u64 {
 
 fn stop(d: &Desktop, e: &mut Extension) {
     e.script = None;
+    e.told = (0.0, 0.0, false);
     e.next = None;
     e.in_sight = false;
     e.cost = (0.0, 0);
     (e.full, e.was_full) = (None, false);
     if let Some(o) = e.overlay.take() {
         o.close(d);
+    }
+}
+/// Puts the player's window back the way it was, unless somebody has changed it since.
+fn give_back(d: &Desktop, e: &mut Extension) {
+    let Some(r) = e.room.take() else { return };
+    let close = |a: i32, b: i32| (a - b).abs() <= 4;
+    if d.place(r.window).is_some_and(|p| close(p.0, r.given.0) && close(p.2, r.given.2)) {
+        let _ = d.reshape(r.window, r.before);
+        if r.maximized {
+            let _ = d.maximize(r.window, true);
+        }
     }
 }
 fn fail(d: &Desktop, e: &mut Extension, why: String) {
@@ -671,7 +740,7 @@ fn run() -> Res<()> {
         Err(_) => json!({}),
     };
     let now = Instant::now();
-    let mut h = Host { player: mpris::refresh(&bus, None), bus, desk: Desktop::open()?, shared, config, config_dirty: false, window: None, tap: audio::Tap::new(), exts: vec![], quiet: heavy_program(), lyrics: online::Lookup::new(), cover: online::Lookup::new(), usage: (now, 0, 0.0) };
+    let mut h = Host { player: mpris::refresh(&bus, None), bus, desk: Desktop::open()?, shared, config, config_dirty: false, window: None, settled: ((0, 0, 0, 0), now), relook: None, tap: audio::Tap::new(), exts: vec![], quiet: heavy_program(), lyrics: online::Lookup::new(), cover: online::Lookup::new(), usage: (now, 0, 0.0) };
     let (mut tick, mut slow, mut recheck) = (now, now, None::<Instant>);
     let mut look = true;
 
@@ -716,6 +785,8 @@ fn run() -> Res<()> {
                 Order::Set(e, k, v) => h.set(&e, &k, v),
                 Order::Open => open_window(),
                 Order::Quit => {
+                    h.exts.iter_mut().for_each(|e| give_back(&h.desk, e));
+                    h.desk.conn.flush()?;
                     h.save();
                     return Ok(());
                 }
@@ -815,6 +886,10 @@ fn run() -> Res<()> {
                 look = true;
             }
         }
+        if h.relook.is_some_and(|t| t <= now) {
+            h.relook = None;
+            look = true;
+        }
         if look {
             look = false;
             // the app somebody steers the music with is the one they look at
@@ -839,7 +914,7 @@ fn run() -> Res<()> {
         let mut until = if look {
             now
         } else if busy { tick.min(now + Duration::from_millis(100)) } else { tick };
-        until = h.exts.iter().filter(|e| e.in_sight).filter_map(|e| e.next).chain(recheck).fold(until, Instant::min);
+        until = h.exts.iter().filter(|e| e.in_sight).filter_map(|e| e.next).chain(recheck).chain(h.relook).fold(until, Instant::min);
         let ms = until.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32;
         let fd = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let mut fds = vec![fd(h.bus.channel().watch().fd), fd(h.desk.conn.stream().as_raw_fd())];

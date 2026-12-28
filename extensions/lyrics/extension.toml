@@ -9,9 +9,7 @@ permissions = ["lyrics", "cover"]
 width = 460
 height = 836
 fps = 30
-anchor = "bottom-right"
-x = -9
-y = -96
+anchor = "beside-right"
 clicks = true
 full = true
 
@@ -45,3 +43,10 @@ label = "Full screen opens on"
 kind = "choice"
 default = "the player's screen"
 options = ["the player's screen", "the main screen"]
+
+[[setting]]
+key = "motion"
+label = "Movement"
+kind = "choice"
+default = "lively"
+options = ["lively", "calm"]

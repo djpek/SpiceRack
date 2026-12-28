@@ -1,9 +1,11 @@
 -- Karaoke lyrics over the blurred cover, as a panel on the player or filling the screen.
 local PAD = 26
 local WHITE, DIM = "#ffffff", "#ffffffb0"
-local GLIDE = 0.35 -- seconds a line takes to move up
+local FLOW = 0.9 -- seconds until every line has settled after a move
+local REST = 0.93 -- size of the lines not being sung
 
 local state, lyrics = "off", nil
+local flow = {} -- the lines, with a pause between where nobody sings for a while
 local shown, from, since = 0, 0, -10 -- current line, where the glide began, when
 local spots = {} -- what can be clicked in the last drawing
 
@@ -16,12 +18,33 @@ local function open_or_close()
 	sr.full_screen(not is_full, sr.setting("screen") == "the main screen")
 end
 
+-- The letters of a long note, to move one by one. Not for scripts whose letters join up.
+local function split(text, size)
+	local out, before = {}, ""
+	for _, code in utf8.codes(text) do
+		if code > 0x058f and code < 0x3000 then
+			return nil
+		end
+		local l = utf8.char(code)
+		local x = sr.text_width(before, size, true)
+		before ..= l
+		if l ~= " " then
+			table.insert(out, { text = l, x = x, wide = sr.text_width(before, size, true) - x })
+		end
+	end
+	return if #out >= 2 and #out <= 14 then out else nil
+end
+
 -- Splits one line into rows that fit. Done once per line and size, when it first comes into view.
 local function layout(line, size, room)
 	if line.size == size and line.room == room then
 		return
 	end
 	line.size, line.room = size, room
+	if line.pause then
+		line.tall = size * 1.7
+		return
+	end
 	local words = line.words
 	if #words < 2 then
 		words = {}
@@ -54,7 +77,11 @@ local function layout(line, size, room)
 			table.insert(line.rows, {})
 			x = 0
 		end
-		table.insert(line.rows[#line.rows], { text = w.text, x = x, wide = wide, start = w.start, stop = w.stop })
+		local part = { text = w.text, x = x, wide = wide, start = w.start, stop = w.stop }
+		if w.start and w.stop - w.start > 0.9 then
+			part.letters = split(w.text, size)
+		end
+		table.insert(line.rows[#line.rows], part)
 		x += wide
 	end
 	line.timed = parts[1] ~= nil and parts[1].start ~= nil
@@ -67,7 +94,7 @@ end
 
 local function line_at(t)
 	local at = 0
-	for i, l in ipairs(lyrics) do
+	for i, l in flow do
 		if l.start > t then
 			break
 		end
@@ -78,8 +105,16 @@ end
 
 function on_lyrics()
 	state, lyrics = sr.lyrics()
-	shown = if lyrics then line_at(now()) else 0
-	since = -10
+	flow = {}
+	local quiet_since = 0
+	for _, l in ipairs(lyrics or {}) do
+		if l.start - quiet_since > 4.5 then
+			table.insert(flow, { pause = true, start = quiet_since, stop = l.start })
+		end
+		table.insert(flow, l)
+		quiet_since = l.stop
+	end
+	shown, since = line_at(now()), -10
 end
 on_lyrics()
 
@@ -122,39 +157,124 @@ local function draw_lyrics(x, top, w, bottom, size, focus)
 	local t = now()
 	local at = line_at(t)
 	if at ~= shown then
-		-- glide for the next line or two, jump for anything further
+		-- flow for the next line or two, jump for anything further
 		from, since = shown, if at > shown and at - shown <= 2 and shown > 0 then t else -10
 		shown = at
 	end
-	local moving = sr.playing() and not sr.quiet() and t - since < GLIDE and t >= since
+	local calm = sr.quiet() or not sr.playing() or sr.setting("motion") == "calm"
+	local moving = not calm and t - since < FLOW and t >= since
+
+	-- a pause only takes room while it is on
+	local function tall(i, current)
+		local l = flow[i]
+		layout(l, size, w)
+		return if l.pause and i ~= current then 0 else l.tall
+	end
 	local shift = 0
 	if moving then
 		for i = from, at - 1 do
-			layout(lyrics[i], size, w)
-			shift += lyrics[i].tall
+			shift += tall(i, from)
 		end
-		shift *= (1 - (t - since) / GLIDE) ^ 3
 	end
+	-- how far a move has come, soft at both ends, later for lines further down
+	local function come(late)
+		if not moving then
+			return 1
+		end
+		local s = math.max(0, t - since - late) * 9
+		return 1 - (1 + s) * math.exp(-s)
+	end
+	local here = come(0)
 
 	local busy = false
+	local function put(p, px, py, z, alpha, o)
+		o.size, o.bold, o.width, o.zoom = size, true, p.wide + size, (o.zoom or 1) * z
+		if o.small then -- resting lines are written at their size, not resized each time
+			o.size, o.zoom, py = size * REST, 1, py + size * (1 - REST) * 0.75
+		end
+		o.color = string.format("#ffffff%02x", math.clamp(math.floor(alpha * 255), 0, 255))
+		o.fill_color = o.fill_color or WHITE
+		sr.text(p.text, px, py, o)
+	end
+
+	-- one word of the line being sung, or of the one before while it calms down
+	local function sing(p, px, py, z, alpha)
+		if t < p.start then
+			return put(p, px, py, z, alpha, {})
+		end
+		local long = math.max(p.stop - p.start, 0.05)
+		local fill = math.min((t - p.start) / long, 1)
+		local up = math.min((t - p.start) / math.min(0.22, long), 1)
+		local down = math.clamp((t - p.stop) / 0.7, 0, 1)
+		local life = up * up * (3 - 2 * up) * (1 - down * down * (3 - 2 * down))
+		busy = busy or (if calm then fill < 1 else down < 1)
+		if calm then
+			life = 0
+		end
+		local strong = math.clamp(long / 0.7, 0.35, 1)
+		if p.letters and life > 0 then
+			for _, l in p.letters do
+				-- a wave that follows the voice through the word
+				local far = (fill - (l.x + l.wide / 2) / p.wide) / 0.24
+				local wave = life * math.exp(-far * far)
+				local done = math.clamp((fill * p.wide - l.x) / l.wide, 0, 1)
+				put(l, px + l.x * z, py - size * (0.05 * life + 0.09 * wave), z, alpha, { fill = done, soft = size * 0.2, glow = 0.75 * wave, zoom = 1 + 0.09 * wave })
+			end
+			return
+		end
+		put(p, px, py - size * 0.06 * life, z, alpha, { fill = fill, soft = size * 0.3, glow = 0.6 * life * strong, zoom = 1 + 0.035 * life * strong })
+	end
+
 	local function draw(i, y)
-		local line = lyrics[i]
-		-- further away is fainter
-		local far = string.format("#ffffff%02x", math.max(28, (if i < at then 90 else 125) * 0.84 ^ (math.abs(i - at) - 1)))
+		local line = flow[i]
+		if line.pause then
+			if i ~= at then
+				return
+			end
+			-- three dots that fill up and breathe until the singing starts again
+			local part = math.clamp((t - line.start) / (line.stop - line.start), 0, 1)
+			local breath = if calm then 0 else math.sin(t * 2.2)
+			local leave = math.clamp((line.stop - t) / 0.4, 0, 1) * here
+			for d = 0, 2 do
+				local on = math.clamp(part * 3 - d, 0, 1)
+				local r = size * (0.27 + 0.03 * breath + 0.05 * on) * leave
+				sr.box(x + size * (0.35 + d * 0.8) - r / 2, y + size * 0.65 - r / 2, r, r, string.format("#ffffff%02x", 70 + math.floor(185 * on)), r / 2)
+			end
+			busy = busy or not calm
+			return
+		end
+
+		local away = math.abs(i - at)
+		local far = math.max(0.1, (if i < at then 0.34 else 0.46) * 0.8 ^ (away - 1))
+		local z, alpha, blur = REST, far, if calm then 0 else size * 0.028 * math.min(away, 4)
+		if i == at then
+			z = REST + (1 - REST) * here
+			alpha = far + (0.5 - far) * here
+			blur = 0
+		elseif i == from and moving then
+			z = 1 - (1 - REST) * here
+			alpha = far + (1 - far) * (1 - here)
+			blur *= here
+		end
 		for r, row in line.rows do
 			local ry = y + (r - 1) * size * 1.32
-			if ry >= top and ry + size * 1.5 <= bottom then
+			-- fade out towards the ends of the area
+			local seen = math.clamp((ry - top + size * 0.6) / (size * 0.9), 0, 1) * math.clamp((bottom - ry - size * 0.7) / size, 0, 1)
+			if seen > 0 then
 				for _, p in row do
-					local color, fill = far, nil
-					if i == at then
-						if not line.timed or t >= p.stop then
-							color = WHITE
-						elseif t > p.start then
-							fill = math.floor((t - p.start) / math.max(p.stop - p.start, 0.01) * p.wide) / p.wide
-							busy = true
-						end
+					local px = x + p.x * z
+					if i == at and line.timed then
+						sing(p, px, ry, z, alpha * seen)
+					elseif i == at then
+						-- only the line has a time: it lights up as a whole
+						local glow = if calm then 0 else 0.5 * here * math.exp(-math.max(0, t - line.start) * 1.6)
+						put(p, px, ry, z, (far + (1 - far) * here) * seen, { glow = if glow > 0.03 then glow else 0 })
+					elseif i == at - 1 and line.timed and t - p.stop < 0.7 and not calm then
+						sing(p, px, ry, z, 1 * seen)
+					else
+						local o = { blur = blur, small = z == REST }
+						put(p, px, ry, z, alpha * seen, o)
 					end
-					sr.text(p.text, x + p.x, ry, { size = size, bold = true, width = p.wide + size, color = color, fill = fill, fill_color = WHITE })
 				end
 			end
 		end
@@ -164,41 +284,40 @@ local function draw_lyrics(x, top, w, bottom, size, focus)
 	end
 
 	-- outward from the current line, so only what is on show gets laid out
-	local y, i = focus + shift, math.max(at, 1)
-	while i <= #lyrics and y < bottom do
-		layout(lyrics[i], size, w)
-		draw(i, y)
-		y += lyrics[i].tall
+	local y, i = focus, math.max(at, 1)
+	while i <= #flow and y < bottom do
+		local high = tall(i, at)
+		draw(i, y + shift * (1 - come(0.045 * (i - at))))
+		y += high
 		i += 1
 	end
-	if i > #lyrics and y + size < bottom then
+	if i > #flow and y + size < bottom then
 		sr.text("Lyrics from " .. lyrics.source, x, y + 8, { size = math.max(13, size * 0.4), width = w, color = DIM })
 	end
-	y, i = focus + shift, at - 1
-	while i >= 1 and y > top do
-		layout(lyrics[i], size, w)
-		y -= lyrics[i].tall
-		draw(i, y)
+	y, i = focus, at - 1
+	while i >= 1 and y + shift > top do
+		y -= tall(i, if moving then from else at)
+		draw(i, y + shift * (1 - here))
 		i -= 1
 	end
 
-	if moving then
+	if moving or busy then
 		return 0
-	elseif busy then
-		return 0.05 -- the fill looks smooth at 20 a second
 	end
 	-- sleep until the next word or line
-	local due = if lyrics[at + 1] then lyrics[at + 1].start else math.huge
-	if at > 0 and lyrics[at].timed then
-		for _, row in lyrics[at].rows do
+	local due = if flow[at + 1] then flow[at + 1].start else math.huge
+	if at > 0 and flow[at].timed then
+		for _, row in flow[at].rows do
 			for _, p in row do
 				if p.start > t then
 					due = math.min(due, p.start)
 				end
 			end
 		end
+	elseif at > 0 and not calm and t - flow[at].start < 2 then
+		due = math.min(due, t + 0.05) -- the glow of a whole line fades
 	end
-	return if due < math.huge then due - t else nil
+	return if due < math.huge then math.max(0, due - t) else nil
 end
 
 local function clock(s)
@@ -280,8 +399,7 @@ function on_frame()
 	local round = if is_full then 0 else 10
 	local back = sr.cover(true)
 	if back then
-		sr.picture(back, 0, 0, w, h, { radius = round })
-		sr.box(0, 0, w, h, if is_full then "#00000090" else "#00000078", round)
+		sr.picture(back, 0, 0, w, h, { radius = round, shade = if is_full then 0.56 else 0.47 })
 	else
 		sr.box(0, 0, w, h, "#1c1c20", round)
 	end

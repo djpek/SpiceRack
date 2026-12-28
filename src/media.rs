@@ -13,7 +13,7 @@ struct Picture {
     from: (String, usize, bool),
     frames: Vec<ImageSurface>,
     /// Frames drawn at the size they are shown, so scaling happens once.
-    scaled: HashMap<(usize, i32, i32), ImageSurface>,
+    scaled: HashMap<(usize, i32, i32, u8, i32), ImageSurface>,
     waiting: Option<Receiver<Result<PathBuf, String>>>,
     /// Goes up when the picture is replaced, so the drawing counts as changed.
     pub version: u32,
@@ -114,28 +114,40 @@ impl Pictures {
         Ok(ready)
     }
 
-    pub fn draw(&mut self, cr: &Context, id: usize, frame: usize, w: i32, h: i32, alpha: f64) -> Result<(), cairo::Error> {
+    pub fn draw(&mut self, cr: &Context, id: usize, frame: usize, w: i32, h: i32, alpha: f64, shade: f64, radius: f64) -> Result<(), cairo::Error> {
         let Some(p) = self.all.get_mut(id) else { return Ok(()) };
         let Some(src) = p.frames.get(frame) else { return Ok(()) };
         if w < 1 || h < 1 || w > 4000 || h > 4000 {
             return Ok(());
         }
-        if !p.scaled.contains_key(&(frame, w, h)) {
+        let key = (frame, w, h, (shade * 255.0) as u8, radius.round() as i32);
+        if !p.scaled.contains_key(&key) {
             if p.scaled.len() >= MAX_FRAMES + 16 {
                 p.scaled.clear();
             }
             let s = ImageSurface::create(Format::ARgb32, w, h)?;
             let c = Context::new(&s)?;
+            if radius > 0.0 {
+                crate::window::round(&c, crate::ext::Rect { x: 0.0, y: 0.0, w: w as f64, h: h as f64 }, radius);
+                c.clip();
+            }
             c.scale(w as f64 / src.width() as f64, h as f64 / src.height() as f64);
             c.set_source_surface(src, 0.0, 0.0)?;
             c.source().set_filter(Filter::Good);
             c.source().set_extend(cairo::Extend::Pad); // no fade to nothing at the edges
             c.paint()?;
+            if shade > 0.0 {
+                c.set_operator(cairo::Operator::Atop); // only where there is picture
+                c.set_source_rgba(0.0, 0.0, 0.0, shade);
+                c.paint()?;
+            }
             drop(c);
-            p.scaled.insert((frame, w, h), s);
+            p.scaled.insert(key, s);
         }
-        cr.set_source_surface(&p.scaled[&(frame, w, h)], 0.0, 0.0)?;
-        cr.paint_with_alpha(alpha)
+        cr.set_source_surface(&p.scaled[&key], 0.0, 0.0)?;
+        // whole pixels are copied, not blended or resampled
+        cr.source().set_filter(Filter::Fast);
+        if alpha >= 1.0 { cr.paint() } else { cr.paint_with_alpha(alpha) }
     }
 }
 
