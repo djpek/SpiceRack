@@ -12,6 +12,7 @@ fps = 30
 anchor = "beside-right"
 clicks = true
 full = true
+inside = true
 
 [[setting]]
 key = "size"
@@ -57,3 +58,9 @@ label = "Translate into (needs your Gemini key)"
 kind = "choice"
 default = "off"
 options = ["off", "English", "Spanish", "French", "German", "Italian", "Portuguese", "Russian", "Japanese", "Korean", "Chinese (simplified)"]
+
+[[setting]]
+key = "guess"
+label = "Follow words on every song (guessed when only lines have times)"
+kind = "toggle"
+default = true

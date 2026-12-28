@@ -46,6 +46,9 @@ pub struct WindowSpec {
     /// May fill the screen when its script asks.
     #[serde(default)]
     pub full: bool,
+    /// Takes the place of the lyrics in a player that offers it.
+    #[serde(default)]
+    pub inside: bool,
     #[serde(default = "corner")]
     pub anchor: String,
     #[serde(default)]
@@ -199,8 +202,8 @@ struct Inner {
     pictures: RefCell<Pictures>,
     deadline: Cell<Duration>,
     spare: Cell<Duration>,
-    /// Width, height, and whether that is a whole screen.
-    size: Cell<(f64, f64, bool)>,
+    /// Width, height, whether that is a whole screen, and whether it is a place inside the player.
+    size: Cell<(f64, f64, bool, bool)>,
     /// The cover already handed to the pictures, by address, with its places.
     cover: Cell<(usize, usize, usize)>,
     ruler: pango::Layout,
@@ -222,8 +225,29 @@ pub struct Script {
     inner: Rc<Inner>,
 }
 
+#[link(name = "fontconfig")]
+extern "C" {
+    fn FcConfigAppFontAddFile(config: *mut libc::c_void, file: *const libc::c_char) -> libc::c_int;
+}
+
+/// Makes Lato known to this program only, nothing gets installed. It has to be a file for that.
+pub fn load_fonts(cache: &Path) {
+    for (name, data) in [("Lato-Regular.ttf", &include_bytes!("../assets/fonts/Lato-Regular.ttf")[..]), ("Lato-Bold.ttf", &include_bytes!("../assets/fonts/Lato-Bold.ttf")[..])] {
+        let file = cache.join(name);
+        if std::fs::metadata(&file).map_or(true, |m| m.len() != data.len() as u64) {
+            let _ = std::fs::create_dir_all(cache).and_then(|_| std::fs::write(&file, data));
+        }
+        if let Ok(path) = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()) {
+            unsafe { FcConfigAppFontAddFile(std::ptr::null_mut(), path.as_ptr()) };
+        }
+    }
+}
+
 pub fn font(size: f64, bold: bool) -> pango::FontDescription {
-    let mut f = pango::FontDescription::from_string(if bold { "Sans Bold" } else { "Sans" });
+    // letters Lato lacks come from the next ones
+    let mut f = pango::FontDescription::new();
+    f.set_family("Lato, Noto Sans, Noto Sans CJK JP, Sans");
+    f.set_weight(if bold { pango::Weight::Bold } else { pango::Weight::Normal });
     f.set_absolute_size(size * pango::SCALE as f64);
     f
 }
@@ -287,7 +311,7 @@ impl Script {
             }};
         }
         // a function, because Luau reads plain values of sr only once, at the start
-        i.size.set((m.window.width as f64, m.window.height as f64, false));
+        i.size.set((m.window.width as f64, m.window.height as f64, false, false));
         add!("size", |_l, w, (): ()| Ok(w.size.get()));
 
         add!("song", |lua, w, (): ()| {
@@ -514,8 +538,8 @@ impl Script {
         *self.inner.world.borrow_mut() = w;
     }
     /// The drawing area changed, by going full screen or back.
-    pub fn resize(&self, w: f64, h: f64, full: bool) -> Result<(), String> {
-        self.inner.size.set((w, h, full));
+    pub fn resize(&self, w: f64, h: f64, full: bool, inside: bool) -> Result<(), String> {
+        self.inner.size.set((w, h, full, inside));
         self.event("on_resize", ())
     }
     pub fn set_settings(&self, s: Map<String, Json>) {
@@ -586,7 +610,7 @@ mod tests {
     fn a_script_sees_its_new_size() {
         let s = run("function on_frame() local w, h, full = sr.size() sr.box(0, 0, w, if full then h else 1) end").unwrap();
         assert_eq!(s.frame().unwrap().0[0].at.h, 1.0);
-        s.resize(1920.0, 1080.0, true).unwrap();
+        s.resize(1920.0, 1080.0, true, false).unwrap();
         assert_eq!(s.frame().unwrap().0[0].at, Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 });
     }
 

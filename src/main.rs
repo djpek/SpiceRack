@@ -26,6 +26,8 @@ use x11rb::protocol::xproto::Window;
 use x11rb::protocol::Event;
 
 const NAME: &str = "com.djvryt.SpiceRack";
+/// How long a place given by the player counts.
+const SPOT: Duration = Duration::from_secs(4);
 const TICK: Duration = Duration::from_secs(1);
 /// Placement settings every extension has, next to its own.
 const PLACE: [(&str, f64, f64); 3] = [("_x", -4000.0, 4000.0), ("_y", -4000.0, 4000.0), ("_scale", 0.25, 4.0)];
@@ -53,12 +55,17 @@ struct Room {
 enum Order {
     Set(String, String, Json),
     Open,
+    Look,
     Quit,
 }
 #[derive(Default)]
 struct Shared {
     state: String,
     asked: Option<Instant>,
+    /// Where the player wants its lyrics drawn, in pixels inside its window. No width while it shows none.
+    spot: Option<(window::Px, Instant)>,
+    /// Whether an extension can take that place.
+    takes: bool,
     orders: Vec<Order>,
 }
 
@@ -76,7 +83,7 @@ struct Extension {
     /// The size it is drawn at, 1 for as written.
     scale: f64,
     /// What the script was last told about its size.
-    told: (f64, f64, bool),
+    told: (f64, f64, bool, bool),
     room: Option<Room>,
     /// Why it was switched off, if it was.
     error: Option<String>,
@@ -164,7 +171,7 @@ impl Host {
                 None => {
                     let id = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
                     let manifest = Manifest::read(&dir);
-                    self.exts.push(Extension { id, dir, manifest, stamp, script: None, overlay: None, parent: None, full: None, was_full: false, scale: 1.0, told: (0.0, 0.0, false), room: None, error: None, next: None, last: None, in_sight: false, spent: Duration::ZERO, frames: 0, cost: (0.0, 0) });
+                    self.exts.push(Extension { id, dir, manifest, stamp, script: None, overlay: None, parent: None, full: None, was_full: false, scale: 1.0, told: (0.0, 0.0, false, false), room: None, error: None, next: None, last: None, in_sight: false, spent: Duration::ZERO, frames: 0, cost: (0.0, 0) });
                 }
             }
         }
@@ -219,7 +226,21 @@ impl Host {
             return Ok(());
         };
         let anchor = set["_anchor"].as_str().unwrap_or("");
-        let beside = self.window.filter(|_| stick && full.is_none() && anchor.starts_with("beside"));
+        let spot = self.shared.lock().unwrap().spot.filter(|s| s.1.elapsed() < SPOT && m.window.inside && stick && full.is_none());
+        if let Some((at, when)) = spot {
+            self.relook = Some(self.relook.unwrap_or(when + SPOT).min(when + SPOT));
+            if at.2 < 60 || at.3 < 60 {
+                // the player shows no lyrics now
+                give_back(&self.desk, e);
+                if let Some(o) = &mut e.overlay {
+                    o.show(&self.desk, false)?;
+                }
+                e.in_sight = false;
+                return Ok(());
+            }
+        }
+        let inside = spot.map(|s| s.0);
+        let beside = self.window.filter(|_| stick && full.is_none() && inside.is_none() && anchor.starts_with("beside"));
         if home != self.settled.0 && beside.is_some() {
             self.settled = (home, Instant::now());
         }
@@ -230,7 +251,7 @@ impl Host {
             self.relook = Some(self.settled.1 + Duration::from_millis(650));
         }
         let mut scale = num("_scale").clamp(0.25, 4.0);
-        if full.is_some() {
+        if full.is_some() || inside.is_some() {
             scale = 1.0;
         } else if stick && beside.is_none() {
             // shrinks to fit a small player window, but stays readable
@@ -242,6 +263,8 @@ impl Host {
         let wide = (m.window.width as f64 * scale).round() as i32;
         let size = if full.is_some() {
             (home.2, home.3)
+        } else if let Some(at) = inside {
+            (at.2.min(4000), at.3.min(4000))
         } else if beside.is_some() {
             // as tall as the player, once that has stopped changing
             let now = e.overlay.as_ref().map(|o| o.size).filter(|_| !calm);
@@ -259,9 +282,9 @@ impl Host {
             e.was_full = full.is_some();
             e.next = Some(Instant::now());
         }
-        let tell = if full.is_some() || beside.is_some() { (size.0 as f64 / scale, size.1 as f64 / scale, full.is_some()) } else { (m.window.width as f64, m.window.height as f64, false) };
+        let tell = if full.is_some() || beside.is_some() || inside.is_some() { (size.0 as f64 / scale, size.1 as f64 / scale, full.is_some(), inside.is_some()) } else { (m.window.width as f64, m.window.height as f64, false, false) };
         if let Some(s) = e.script.as_ref().filter(|_| e.told != tell) {
-            s.resize(tell.0, tell.1, tell.2)?;
+            s.resize(tell.0, tell.1, tell.2, tell.3)?;
             e.told = tell;
             e.next = Some(Instant::now());
         }
@@ -270,6 +293,8 @@ impl Host {
         let y = if anchor.starts_with("top") { home.1 } else if anchor.starts_with("bottom") { home.1 + home.3 - size.1 } else { home.1 + (home.3 - size.1) / 2 };
         let at = if full.is_some() {
             (home.0, home.1)
+        } else if let Some(at) = inside {
+            (home.0 + at.0, home.1 + at.1)
         } else if let Some(win) = beside {
             let right = anchor == "beside-right";
             let screen = self.desk.monitor(Some(home));
@@ -573,7 +598,7 @@ fn proc_ticks(pid: u32) -> u64 {
 
 fn stop(d: &Desktop, e: &mut Extension) {
     e.script = None;
-    e.told = (0.0, 0.0, false);
+    e.told = (0.0, 0.0, false, false);
     e.next = None;
     e.in_sight = false;
     e.cost = (0.0, 0);
@@ -677,6 +702,17 @@ fn publish(bus: &LocalConnection, shared: &Arc<Mutex<Shared>>) -> Res<()> {
             order(&a, Order::Set(e, k, v));
             Ok(())
         });
+        // a player with its own lyrics area calls this every second. True means it can leave the area empty
+        let a = s.clone();
+        b.method("Place", ("x", "y", "width", "height"), ("taken",), move |_, _: &mut (), at: (i32, i32, i32, i32)| {
+            let mut s = a.lock().unwrap();
+            let news = s.spot.map_or(true, |o| o.0 != at || o.1.elapsed() > SPOT);
+            s.spot = Some((at, Instant::now()));
+            if news {
+                s.orders.push(Order::Look);
+            }
+            Ok((s.takes,))
+        });
         let a = s.clone();
         b.method("Open", (), (), move |_, _: &mut (), (): ()| Ok(order(&a, Order::Open)));
         let a = s.clone();
@@ -725,6 +761,7 @@ fn main() {
         }
     }
     if args.first().is_some_and(|a| a == "try") {
+        ext::load_fonts(&home("XDG_CACHE_HOME", ".cache"));
         match tryout::run(&args[1..]) {
             Ok(()) => return,
             Err(e) => {
@@ -791,6 +828,7 @@ fn run() -> Res<()> {
         Ok(s) => serde_json::from_str(&s).map_err(|e| format!("the settings file is damaged: {e}"))?,
         Err(_) => json!({}),
     };
+    ext::load_fonts(&home("XDG_CACHE_HOME", ".cache"));
     let now = Instant::now();
     let mut h = Host { player: mpris::refresh(&bus, None), bus, desk: Desktop::open()?, shared, config, config_dirty: false, window: None, settled: ((0, 0, 0, 0), now), relook: None, tap: audio::Tap::new(), exts: vec![], quiet: heavy_program(), lyrics: online::Lookup::new(), cover: online::Lookup::new(), translation: online::Lookup::new(), usage: (now, 0, 0.0) };
     let (mut tick, mut slow, mut recheck) = (now, now, None::<Instant>);
@@ -836,6 +874,7 @@ fn run() -> Res<()> {
             match o {
                 Order::Set(e, k, v) => h.set(&e, &k, v),
                 Order::Open => open_window(),
+                Order::Look => look = true,
                 Order::Quit => {
                     h.exts.iter_mut().for_each(|e| give_back(&h.desk, e));
                     h.desk.conn.flush()?;
@@ -952,6 +991,7 @@ fn run() -> Res<()> {
             h.arrange();
         }
         h.look_up();
+        h.shared.lock().unwrap().takes = h.exts.iter().any(|e| e.script.is_some() && e.manifest.as_ref().is_ok_and(|m| m.window.inside));
         let wants_sound = h.uses("sound");
         let who = h.player.as_ref().filter(|p| wants_sound && p.clock.playing).map(|p| (p.name.clone(), p.pid));
         h.tap.beat.given = h.player.as_ref().map_or(0.0, |p| p.song.bpm);

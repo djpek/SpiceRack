@@ -66,7 +66,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let full = opt.get("full").and_then(|f| f.split_once('x')).and_then(|(w, h)| Some((w.parse::<i32>().ok()?.clamp(100, 8000), h.parse::<i32>().ok()?.clamp(100, 8000))));
     let (w, h) = full.unwrap_or((m.window.width as i32, m.window.height as i32));
     if full.is_some() {
-        s.resize(w as f64, h as f64, true)?;
+        s.resize(w as f64, h as f64, !opt.contains_key("inside"), opt.contains_key("inside"))?;
     }
     // big ones are saved one moment only
     let count = if full.is_some() { 1 } else { 4 };

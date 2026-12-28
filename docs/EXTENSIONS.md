@@ -18,6 +18,7 @@ width = 180                     # 16 to 2000
 height = 180
 fps = 30                        # the most it may draw, 30 is the limit
 full = false                    # true: may fill the screen with sr.full_screen
+inside = false                  # true: draws in the player's own lyrics area, when the player offers it
 clicks = false                  # true: gets clicks. false: clicks go through to the player
 anchor = "bottom-right"         # beside-right and beside-left: next to the player, as tall as it, which makes
                                 # room when needed. On top of it: top-left, top, top-right, center, bottom-left, bottom, bottom-right
@@ -48,7 +49,7 @@ A frame is drawn after each.
 
 | Function | What it does |
 |---|---|
-| `sr.size()` | width and height of the drawing area, and whether it fills a screen |
+| `sr.size()` | width and height of the drawing area, whether it fills a screen, and whether it is inside the player |
 | `sr.full_screen(on, main)` | fill the screen the player is on, or the main one. Needs `full = true`. Escape always closes it |
 | `sr.song()` | `{id, title, artist, album, length}`, or nil without a player |
 | `sr.playing()`, `sr.position()` | true/false, seconds |

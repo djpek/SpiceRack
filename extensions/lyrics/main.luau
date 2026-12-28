@@ -47,7 +47,7 @@ local function layout(line, size, room)
 		return
 	end
 	local words = line.words
-	if #words < 2 then
+	if #words == 0 or (#words < 2 and not words[1].guess) then
 		words = {}
 		for w in string.gmatch(line.text, "%S+%s*") do
 			table.insert(words, { text = w })
@@ -79,7 +79,7 @@ local function layout(line, size, room)
 			x = 0
 		end
 		local part = { text = w.text, x = x, wide = wide, start = w.start, stop = w.stop }
-		if w.start and w.stop - w.start > 0.9 then
+		if w.start and not w.guess and w.stop - w.start > 0.9 then
 			part.letters = split(w.text, size)
 		end
 		table.insert(line.rows[#line.rows], part)
@@ -129,8 +129,69 @@ local function line_at(t)
 	return at
 end
 
+-- About how long a word takes to sing, in syllables.
+local function weight(word)
+	local n, inside, last = 0, false, 0
+	for _, c in utf8.codes(string.lower(word)) do
+		local vowel = c == 97 or c == 101 or c == 105 or c == 111 or c == 117 or c == 121 or (c >= 0xe0 and c <= 0xff and c ~= 0xe7 and c ~= 0xf1) or (c >= 0x430 and c <= 0x44f and string.find("аеиоуыэюя", utf8.char(c), 1, true) ~= nil)
+		if c >= 0x4e00 and c <= 0x9fff then
+			n += 1.8
+		elseif (c >= 0x3040 and c <= 0x30ff) or (c >= 0xac00 and c <= 0xd7af) then
+			n += 1
+		elseif vowel and not inside then
+			n += 1
+		end
+		inside = vowel
+		if c > 96 then
+			last = c
+		end
+	end
+	if last == 101 and n > 1 then
+		n -= 1 -- the silent e of "time"
+	end
+	return math.max(n, 1) + 0.4
+end
+
+-- Guesses word times for lines that only have a start. Next to real ones it is typically a quarter of a second off.
+local function guess(lines)
+	local paces = {}
+	for _, l in ipairs(lines) do
+		if #l.words < 2 then
+			local parts, sum = {}, 0
+			for w in string.gmatch(l.text, "%S+%s*") do
+				local much = weight(w)
+				table.insert(parts, { text = w, much = much })
+				sum += much
+			end
+			if #parts > 0 then
+				-- the last word is held longer, the others share the rest of the line
+				l.parts, l.sum = parts, sum
+				table.insert(paces, (l.stop - l.start) / sum)
+			end
+		end
+	end
+	table.sort(paces)
+	local pace = paces[math.ceil(#paces / 2)]
+	for _, l in ipairs(lines) do
+		if l.parts then
+			local long = math.min((l.stop - l.start) * 0.95, l.sum * pace)
+			local tail = l.parts[#l.parts]
+			local all, at = l.sum + tail.much * 0.6, l.start
+			for i, w in l.parts do
+				local take = long * w.much * (if i == #l.parts then 1.6 else 1) / all
+				w.start, w.stop, w.guess = at, at + take, true
+				at += take
+			end
+			l.words, l.parts = l.parts, nil
+		end
+	end
+end
+
 function on_lyrics()
 	state, lyrics = sr.lyrics()
+	if lyrics and sr.setting("guess") then
+		guess(lyrics)
+	end
 	flow = {}
 	local quiet_since = 0
 	for i, l in ipairs(lyrics or {}) do
@@ -154,7 +215,9 @@ function on_translation()
 end
 
 function on_setting(key)
-	if key == "translate" then
+	if key == "guess" then
+		on_lyrics()
+	elseif key == "translate" then
 		on_translation()
 	end
 end
@@ -452,7 +515,12 @@ local WHY = {
 
 function on_frame()
 	spots = {}
-	local w, h, is_full = sr.size()
+	local w, h, is_full, inside = sr.size()
+	if inside then
+		-- on the player's own background, in the place of its lyrics
+		local size = math.clamp(w * 0.066, 20, 60) * sr.setting("size") / 30
+		return draw_lyrics(8, 0, w - 16, h, size, h * 0.34)
+	end
 	local round = if is_full then 0 else 10
 	local back = sr.cover(true)
 	if back then
