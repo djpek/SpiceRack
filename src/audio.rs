@@ -272,6 +272,11 @@ impl Beat {
             l as f64 + if bend < 0.0 { (0.5 * (a - c) / bend).clamp(-0.5, 0.5) as f64 } else { 0.0 }
         };
         let period = peak(2 * best) / 2.0 / 100.0;
+        // a new tempo counts from now on, not back to the last beat that was sure
+        if let Some(end) = self.heard_until().filter(|_| self.anchor.is_some()) {
+            self.count = self.count(end);
+            self.anchor = Some(end);
+        }
         self.sure = (ac[best] / ac[0]).clamp(0.0, 1.0) as f64;
         if self.sure < 0.08 {
             return;
@@ -293,8 +298,12 @@ impl Beat {
         }
         self.line_up();
     }
+    fn heard_until(&self) -> Option<Instant> {
+        // the samples not yet in a full 10 ms belong after the newest jump
+        Some(self.origin? + Duration::from_secs_f64((self.samples as f64 - self.in_hop as f64) / RATE as f64))
+    }
     fn line_up(&mut self) {
-        let Some(origin) = self.origin else { return };
+        let Some(end) = self.heard_until() else { return };
         let n = self.jumps.len();
         let step = self.period * 100.0;
         let (mut best, mut score) = (0, f32::MIN);
@@ -313,10 +322,11 @@ impl Beat {
                 (best, score) = (off, s);
             }
         }
-        // the samples not yet in a full 10 ms belong after the newest jump
-        let end = origin + Duration::from_secs_f64((self.samples as f64 - self.in_hop as f64) / RATE as f64);
         let beat = end.checked_sub(Duration::from_secs_f64((best as f64 + 1.0) / 100.0)).unwrap_or(end);
-        self.count = self.count(beat).round();
+        // moves over to the beat it hears, slowly while it is not sure
+        let now = self.count(beat);
+        let pull = if self.anchor.is_none() { 1.0 } else { (self.sure * 2.5).min(1.0) };
+        self.count = now + (now.round() - now) * pull;
         self.anchor = Some(beat);
     }
 }
@@ -375,6 +385,25 @@ mod tests {
         let mut quiet = Beat::new();
         follow(&mut quiet, &vec![0.0; RATE * 10], t, 0);
         assert_eq!(quiet.sure, 0.0);
+    }
+
+    #[test]
+    fn the_count_never_leaps() {
+        // a steady song, noise without a beat, then another tempo
+        let mut seed = 7u32;
+        let noise: Vec<f32> = (0..RATE * 8).map(|_| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed as f32 / u32::MAX as f32 * 0.2 - 0.1 }).collect();
+        let all = [song(90.0, 10.0), noise, song(97.0, 10.0)].concat();
+        let (mut b, t) = (Beat::new(), Instant::now());
+        let mut last: Option<f64> = None;
+        for (i, c) in all.chunks(1020).enumerate() {
+            let at = t + Duration::from_secs_f64(((i * 1020) + c.len()) as f64 / RATE as f64);
+            b.feed(c, at);
+            if let Some(l) = last {
+                let step = b.count(at) - l;
+                assert!((-0.55..0.8).contains(&step), "leapt {step:.2} beats after {:.1} s", i as f64 * 0.085);
+            }
+            last = b.anchor.map(|_| b.count(at));
+        }
     }
 
     #[test]

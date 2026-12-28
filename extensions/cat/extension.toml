@@ -35,6 +35,13 @@ kind = "toggle"
 default = false
 
 [[setting]]
+key = "speed"
+label = "Speed"
+kind = "choice"
+default = "normal"
+options = ["slower", "normal", "faster"]
+
+[[setting]]
 key = "early"
 label = "Dance earlier (+) or later (-), milliseconds"
 kind = "number"
