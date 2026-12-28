@@ -87,20 +87,18 @@ impl Desktop {
             || matches!((desk.first(), now.first()), (Some(a), Some(b)) if a != b && *a != u32::MAX)
     }
 
-    /// Whether the player's window is on show, and whether one other window covers the whole area.
-    pub fn sight(&self, player: Option<Window>, own: &[Window], area: Px) -> (bool, bool) {
-        if player.is_some_and(|w| self.hidden(w)) {
-            return (false, true);
-        }
+    /// Whether an extension at this place can be seen: its player is on show there, or for a
+    /// free-standing one, no window covers all of it.
+    pub fn sight(&self, player: Option<Window>, me: Window, own: &[Window], area: Px) -> bool {
         let all = self.numbers(self.root, self.atoms._NET_CLIENT_LIST_STACKING);
-        // a free-standing one sits below every other window
-        let above = player.and_then(|p| all.iter().position(|&w| w == p)).map_or(0, |i| i + 1);
-        let covered = all[above..].iter().filter(|w| !own.contains(w)).any(|&w| {
-            self.place(w).is_some_and(|(x, y, ww, h)| x <= area.0 && y <= area.1 && x + ww >= area.0 + area.2 && y + h >= area.1 + area.3)
-                && !self.hidden(w)
-                && self.conn.get_geometry(w).ok().and_then(|c| c.reply().ok()).is_some_and(|g| g.depth != 32)
-        });
-        (true, covered)
+        let base = player.unwrap_or(me);
+        if player.is_some_and(|w| self.hidden(w)) {
+            return false;
+        }
+        let above = all.iter().position(|&w| w == base).map_or(all.len(), |i| i + 1);
+        let mut front = all[above..].iter().filter(|w| !own.contains(w) && !self.hidden(**w)).filter_map(|&w| self.place(w));
+        // a new window starts on top of everything, so on a player anything in front has to hide it
+        !front.any(|w| if player.is_some() { overlaps(w, area) } else { covers(w, area) })
     }
 
     pub fn main_monitor(&self) -> Px {
@@ -108,6 +106,13 @@ impl Desktop {
         let m = all.iter().find(|m| m.primary).or(all.first());
         m.map_or((0, 0, 1920, 1080), |m| (m.x as i32, m.y as i32, m.width as i32, m.height as i32))
     }
+}
+
+fn overlaps(w: Px, a: Px) -> bool {
+    w.0 < a.0 + a.2 && a.0 < w.0 + w.2 && w.1 < a.1 + a.3 && a.1 < w.1 + w.3
+}
+fn covers(w: Px, a: Px) -> bool {
+    w.0 <= a.0 && w.1 <= a.1 && w.0 + w.2 >= a.0 + a.2 && w.1 + w.3 >= a.1 + a.3
 }
 
 /// A drawing that repaints only what changed.
@@ -342,4 +347,17 @@ fn draw(cr: &Context, it: &Item, scale: f64, pics: &mut Pictures) -> Result<(), 
         }
     }
     cr.restore()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_in_front_are_noticed() {
+        let panel = (2181, 148, 460, 836);
+        assert!(overlaps((730, 46, 1920, 1034), panel) && covers((730, 46, 1920, 1034), panel));
+        assert!(overlaps((2500, 900, 300, 300), panel) && !covers((2500, 900, 300, 300), panel));
+        assert!(!overlaps((0, 1080, 3440, 1440), panel) && !overlaps((730, 46, 1451, 1034), panel));
+    }
 }

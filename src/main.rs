@@ -206,9 +206,9 @@ impl Host {
         let y = if anchor.starts_with("top") { home.1 } else if anchor.starts_with("bottom") { home.1 + home.3 - size.1 } else { home.1 + (home.3 - size.1) / 2 };
         let at = (x + num("_x") as i32, y + num("_y") as i32);
         o.move_to(&self.desk, at)?;
-        let (shown, covered) = self.desk.sight(parent, &own, (at.0, at.1, size.0, size.1));
-        o.show(&self.desk, shown)?;
-        let sight = shown && !covered;
+        let sight = self.desk.sight(parent, o.win, &own, (at.0, at.1, size.0, size.1));
+        // a free-standing one stays below other windows by itself and only stops drawing
+        o.show(&self.desk, sight || parent.is_none())?;
         if sight && !e.in_sight {
             e.next = Some(Instant::now());
         }
