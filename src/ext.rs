@@ -16,7 +16,7 @@ const START_LIMIT: Duration = Duration::from_millis(300);
 const MEMORY_LIMIT: usize = 16 << 20;
 const MAX_ITEMS: usize = 1000;
 const MAX_TEXT: usize = 4000;
-pub const PERMISSIONS: [&str; 3] = ["sound", "lyrics", "cover"];
+pub const PERMISSIONS: [&str; 4] = ["sound", "lyrics", "cover", "translate"];
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
@@ -185,6 +185,8 @@ pub struct World {
     pub lyrics: Option<Rc<crate::online::Lyrics>>,
     pub lyrics_state: &'static str,
     pub cover: Option<Rc<crate::online::Cover>>,
+    pub translation: Option<Rc<Vec<String>>>,
+    pub translation_state: &'static str,
 }
 
 struct Inner {
@@ -202,6 +204,8 @@ struct Inner {
     /// The cover already handed to the pictures, by address, with its places.
     cover: Cell<(usize, usize, usize)>,
     ruler: pango::Layout,
+    /// The language the script wants the lyrics in.
+    language: RefCell<Option<String>>,
 }
 
 /// Things a script asks the host to do.
@@ -263,6 +267,7 @@ impl Script {
             spare: Cell::new(SAVED_LIMIT),
             size: Default::default(),
             cover: Default::default(),
+            language: Default::default(),
             ruler: pango::Layout::new(&pangocairo::prelude::FontMapExt::create_context(&pangocairo::FontMap::default())),
         });
         let s = Script { lua: Lua::new(), inner };
@@ -344,6 +349,18 @@ impl Script {
                 t.push(line)?;
             }
             Ok((w.lyrics_state, Some(t)))
+        });
+        let translate = allowed("translate");
+        // state, then one text for each line of sr.lyrics() when it is "ready". No language stops it.
+        add!("translation", |_l, w, language: Option<String>| {
+            if !translate {
+                return Err(mlua::Error::runtime("sr.translation needs permissions = [\"lyrics\", \"translate\"]"));
+            }
+            let language = language.map(|l| l.chars().filter(|c| c.is_alphabetic() || " ()-".contains(*c)).take(40).collect::<String>()).filter(|l| !l.is_empty());
+            let on = language.is_some();
+            *w.language.borrow_mut() = language;
+            let w = w.world.borrow();
+            Ok(if on { (w.translation_state, w.translation.as_ref().map(|t| t.to_vec())) } else { ("off", None) })
         });
         // the song's cover as a picture, or nil until it is there
         add!("cover", |lua, w, blurred: Option<bool>| {
@@ -522,6 +539,9 @@ impl Script {
         Ok((std::mem::take(&mut *self.inner.items.borrow_mut()), next.filter(|n| n.is_finite())))
     }
 
+    pub fn language(&self) -> Option<String> {
+        self.inner.language.borrow().clone()
+    }
     pub fn asks(&self) -> Vec<Ask> {
         std::mem::take(&mut *self.inner.asks.borrow_mut())
     }

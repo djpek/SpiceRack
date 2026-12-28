@@ -11,7 +11,7 @@ author = "You"
 license = "Apache-2.0"
 description = "One sentence."   # optional
 api = 1
-permissions = ["sound"]         # optional, the person has to say yes: sound, lyrics, cover
+permissions = ["sound"]         # optional, the person has to say yes: sound, lyrics, cover, translate
 
 [window]
 width = 180                     # 16 to 2000
@@ -42,7 +42,7 @@ Every extension also gets spot, size and "stick to the player" settings from Spi
 for the next event. SpiceRack compares the drawing with the last one and repaints only what differs.
 Nothing is called for drawing while the music is paused or the window is out of sight.
 
-Optional events: `on_song()`, `on_play()`, `on_seek()`, `on_quiet()`, `on_lyrics()`, `on_cover()`, `on_setting(key)`, `on_click(x, y)`, `on_resize()`,
+Optional events: `on_song()`, `on_play()`, `on_seek()`, `on_quiet()`, `on_lyrics()`, `on_cover()`, `on_translation()`, `on_setting(key)`, `on_click(x, y)`, `on_resize()`,
 `on_key(key)` (space, left, right, f, l, only while filling the screen).
 A frame is drawn after each.
 
@@ -55,6 +55,7 @@ A frame is drawn after each.
 | `sr.play_pause()`, `sr.next()`, `sr.previous()`, `sr.seek(seconds)` | control the player |
 | `sr.beat()` | `{count, bpm, sure, loudness}`. `count` grows by 1 each beat, with a fraction. Needs `sound` |
 | `sr.lyrics()` | state (`searching`, `ready`, `none`, `offline`), then a list of lines `{text, start, stop, words}` with `source` and `instrumental`. `words` is a list of `{text, start, stop}`, empty when only lines have times. Needs `lyrics` |
+| `sr.translation(language)` | state (as above, or `nokey`), then one text for each line of `sr.lyrics()`, empty when it needs none. Made by Google Gemini with the person's own key. Needs `lyrics` and `translate` |
 | `sr.cover(blurred)` | the song's cover as a picture, or nil until it is there. Needs `cover` |
 | `sr.quiet()` | true while Blender or a game runs: 5 frames a second, leave out effects. A person can switch this off per extension |
 | `sr.icon(name, x, y, size, color)` | play, pause, next, previous, expand or close |
@@ -76,4 +77,5 @@ There is no access to the internet, files or programs beyond the permissions abo
 ## Trying it out
 
 `spicerack try extensions/cat out.png title="Song" artist="Artist" length=200 at=30 seconds=8` runs an extension against a
-pretend player without a screen, prints its cost and saves four moments side by side. `full=1920x1080` tries the full-screen view. `set.KEY=VALUE` changes a setting.
+pretend player without a screen, prints its cost and saves four moments side by side. `full=1920x1080` tries the full-screen view,
+`translation=demo` fills in made-up translations. `set.KEY=VALUE` changes a setting.

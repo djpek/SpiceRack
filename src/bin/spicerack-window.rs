@@ -1,4 +1,7 @@
 //! The settings window. A program of its own, so it costs nothing while closed.
+#[path = "../secret.rs"]
+mod secret;
+
 use dbus::blocking::Connection;
 use gtk::prelude::*;
 use gtk::{glib, Align, Orientation};
@@ -43,6 +46,7 @@ fn explain(p: &str) -> &str {
         "sound" => "listen to the player's own sound to find the beat. Nothing is recorded.",
         "lyrics" => "look up lyrics at lrclib.net. It sends the song's title and artist.",
         "cover" => "download the song's cover picture from the address the player gives.",
+        "translate" => "send lyrics to Google Gemini to translate them, with your own key, when you pick a language.",
         other => other,
     }
 }
@@ -176,6 +180,49 @@ fn extension(win: &gtk::Window, bus: &Rc<Connection>, e: &Json) -> (gtk::Box, Ro
     (all, Row { id, switch, cost, busy })
 }
 
+/// Where the person pastes the Gemini key. It goes straight into the password store and is not shown again.
+fn key_box() -> gtk::Box {
+    let all = gtk::Box::new(Orientation::Vertical, 6);
+    all.add(&label("Gemini key, for translated lyrics", "title"));
+    let state = label("", "dim-label");
+    let tell = |s: &gtk::Label, there: bool| s.set_text(if there { "A key is saved in your password store." } else { "Paste your key from aistudio.google.com here. It is stored encrypted on this computer." });
+    tell(&state, secret::get("gemini").is_some());
+    let line = gtk::Box::new(Orientation::Horizontal, 6);
+    let entry = gtk::Entry::new();
+    entry.set_visibility(false);
+    entry.set_input_purpose(gtk::InputPurpose::Password);
+    entry.set_placeholder_text(Some("Key"));
+    if let Some(a) = entry.accessible() {
+        a.set_name("Gemini key");
+    }
+    let save = gtk::Button::with_label("Save");
+    let remove = gtk::Button::with_label("Remove");
+    line.pack_start(&entry, true, true, 0);
+    line.add(&save);
+    line.add(&remove);
+    let keep = move |entry: &gtk::Entry, state: &gtk::Label, value: &str| match secret::set("gemini", value) {
+        Ok(()) => {
+            entry.set_text("");
+            tell(state, !value.is_empty());
+        }
+        Err(e) => state.set_text(&format!("That did not work: {e}")),
+    };
+    let (e, s) = (entry.clone(), state.clone());
+    save.connect_clicked(move |_| {
+        let v = e.text().trim().to_string();
+        if !v.is_empty() {
+            keep(&e, &s, &v);
+        }
+    });
+    let b = save.clone();
+    entry.connect_activate(move |_| b.clicked());
+    let (e, s) = (entry, state.clone());
+    remove.connect_clicked(move |_| keep(&e, &s, ""));
+    all.add(&line);
+    all.add(&state);
+    all
+}
+
 fn main() {
     if gtk::init().is_err() {
         eprintln!("no desktop to show a window on");
@@ -201,6 +248,7 @@ fn main() {
     page.add(&song);
     page.add(&total);
     page.add(&list);
+    page.add(&key_box());
     let scroll = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).build();
     scroll.add(&page);
     win.add(&scroll);

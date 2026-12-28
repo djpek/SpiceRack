@@ -3,7 +3,7 @@ author = "Dj vrYT"
 license = "Apache-2.0"
 description = "Karaoke lyrics over the blurred cover, on the player or filling the screen."
 api = 1
-permissions = ["lyrics", "cover"]
+permissions = ["lyrics", "cover", "translate"]
 
 [window]
 width = 460
@@ -50,3 +50,10 @@ label = "Movement"
 kind = "choice"
 default = "lively"
 options = ["lively", "calm"]
+
+[[setting]]
+key = "translate"
+label = "Translate into (needs your Gemini key)"
+kind = "choice"
+default = "off"
+options = ["off", "English", "Spanish", "French", "German", "Italian", "Portuguese", "Russian", "Japanese", "Korean", "Chinese (simplified)"]

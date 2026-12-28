@@ -25,6 +25,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     for (k, v) in opt.iter().filter_map(|(k, v)| Some((k.strip_prefix("set.")?, v))) {
         set.insert(k.to_string(), serde_json::from_str(v).unwrap_or(json!(v)));
     }
+    let set_language = set.get("translate").and_then(|v| v.as_str()).unwrap_or("English").to_string();
     let cache = crate::home("XDG_CACHE_HOME", ".cache");
     let song = Song { id: "/try".into(), title: text("title", "Test Song"), artist: text("artist", "Test Artist"), album: String::new(), cover: text("cover", ""), length: num("length", 200.0) };
     let wants = |p: &str| m.permissions.iter().any(|x| x == p);
@@ -43,10 +44,19 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if wants("cover") && !world.song.cover.is_empty() {
         world.cover = online::cover(&world.song.cover, &cache)?.map(Rc::new);
     }
+    if let (Some(l), Some(how)) = (&world.lyrics, opt.get("translation")) {
+        // "real" asks Gemini, anything else shows made-up text of the usual length
+        let lines: Vec<String> = l.lines.iter().map(|l| l.text.clone()).collect();
+        let to = set_language.clone();
+        let t = if *how == "real" { online::translation(&world.song, &lines, &to, &cache)? } else { Some(lines.iter().map(|l| format!("«{}»", l.to_uppercase())).collect()) };
+        world.translation_state = if t.is_some() { "ready" } else { "none" };
+        world.translation = t.map(Rc::new);
+    }
     world.position = num("at", 30.0);
     call(&world, "on_song")?;
     call(&world, "on_lyrics")?;
     call(&world, "on_cover")?;
+    call(&world, "on_translation")?;
     let began = Instant::now();
     while s.pictures().waiting() && began.elapsed() < Duration::from_secs(60) {
         s.pictures().collect()?;

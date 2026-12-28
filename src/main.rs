@@ -4,6 +4,7 @@ mod ext;
 mod media;
 mod mpris;
 mod online;
+mod secret;
 mod tryout;
 mod window;
 
@@ -104,6 +105,7 @@ struct Host {
     quiet: Option<String>,
     lyrics: online::Lookup<online::Lyrics>,
     cover: online::Lookup<online::Cover>,
+    translation: online::Lookup<Vec<String>>,
     usage: (Instant, u64, f64),
 }
 
@@ -310,6 +312,8 @@ impl Host {
         w.lyrics = self.lyrics.found.clone();
         w.lyrics_state = self.lyrics.state;
         w.cover = self.cover.found.clone();
+        w.translation = self.translation.found.clone();
+        w.translation_state = self.translation.state;
         w
     }
 
@@ -331,11 +335,22 @@ impl Host {
             }
             if self.uses("cover") && !song.cover.is_empty() {
                 let url = song.cover.clone();
+                let cache = cache.clone();
                 self.cover.want(&song.cover, move || online::cover(&url, &cache));
+            }
+            let language = self.exts.iter().filter(|e| e.in_sight).find_map(|e| e.script.as_ref()?.language());
+            if let (true, Some(to), Some(l)) = (self.uses("translate"), language, self.lyrics.found.clone()) {
+                let lines: Vec<String> = l.lines.iter().map(|l| l.text.clone()).collect();
+                if self.translation.want(&format!("{to}|{}|{}", song.id, song.title), move || online::translation(&song, &lines, &to, &cache)) {
+                    self.announce("on_translation");
+                }
             }
         }
         if self.lyrics.collect() {
             self.announce("on_lyrics");
+        }
+        if self.translation.collect() {
+            self.announce("on_translation");
         }
         if self.cover.collect() {
             self.announce("on_cover");
@@ -537,7 +552,7 @@ impl Host {
             json!({"name": p.name, "remotes": p.remotes, "title": p.song.title, "artist": p.song.artist, "playing": p.clock.playing, "position": p.clock.at(now), "reported": p.clock.trusted})
         });
         let b = &self.tap.beat;
-        json!({"player": player, "quiet": self.quiet, "lyrics": {"state": self.lyrics.state, "lines": self.lyrics.found.as_ref().map_or(0, |l| l.lines.len()), "word_timed": self.lyrics.found.as_ref().is_some_and(|l| l.lines.iter().any(|l| l.words.len() > 1))}, "cpu": self.usage.2, "memory": resident(std::process::id()) + self.tap.pid().map_or(0.0, resident),
+        json!({"player": player, "quiet": self.quiet, "translation": self.translation.state, "lyrics": {"state": self.lyrics.state, "lines": self.lyrics.found.as_ref().map_or(0, |l| l.lines.len()), "word_timed": self.lyrics.found.as_ref().is_some_and(|l| l.lines.iter().any(|l| l.words.len() > 1))}, "cpu": self.usage.2, "memory": resident(std::process::id()) + self.tap.pid().map_or(0.0, resident),
             "beat": {"bpm": b.bpm(), "sure": b.sure, "count": b.count(now), "loudness": b.loudness}, "extensions": exts})
         .to_string()
     }
@@ -740,7 +755,7 @@ fn run() -> Res<()> {
         Err(_) => json!({}),
     };
     let now = Instant::now();
-    let mut h = Host { player: mpris::refresh(&bus, None), bus, desk: Desktop::open()?, shared, config, config_dirty: false, window: None, settled: ((0, 0, 0, 0), now), relook: None, tap: audio::Tap::new(), exts: vec![], quiet: heavy_program(), lyrics: online::Lookup::new(), cover: online::Lookup::new(), usage: (now, 0, 0.0) };
+    let mut h = Host { player: mpris::refresh(&bus, None), bus, desk: Desktop::open()?, shared, config, config_dirty: false, window: None, settled: ((0, 0, 0, 0), now), relook: None, tap: audio::Tap::new(), exts: vec![], quiet: heavy_program(), lyrics: online::Lookup::new(), cover: online::Lookup::new(), translation: online::Lookup::new(), usage: (now, 0, 0.0) };
     let (mut tick, mut slow, mut recheck) = (now, now, None::<Instant>);
     let mut look = true;
 
@@ -910,7 +925,7 @@ fn run() -> Res<()> {
         h.desk.conn.flush()?;
 
         // 6. sleep until something happens
-        let busy = h.tap.connecting() || h.lyrics.waiting() || h.cover.waiting() || h.exts.iter().any(|e| e.script.as_ref().is_some_and(|s| s.pictures().waiting()));
+        let busy = h.tap.connecting() || h.lyrics.waiting() || h.cover.waiting() || h.translation.waiting() || h.exts.iter().any(|e| e.script.as_ref().is_some_and(|s| s.pictures().waiting()));
         let mut until = if look {
             now
         } else if busy { tick.min(now + Duration::from_millis(100)) } else { tick };

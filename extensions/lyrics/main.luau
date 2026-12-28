@@ -5,6 +5,7 @@ local FLOW = 0.9 -- seconds until every line has settled after a move
 local REST = 0.93 -- size of the lines not being sung
 
 local state, lyrics = "off", nil
+local meaning, meant = "off", nil -- state of the translation, and its lines
 local flow = {} -- the lines, with a pause between where nobody sings for a while
 local shown, from, since = 0, 0, -10 -- current line, where the glide began, when
 local spots = {} -- what can be clicked in the last drawing
@@ -84,8 +85,33 @@ local function layout(line, size, room)
 		table.insert(line.rows[#line.rows], part)
 		x += wide
 	end
+	-- the translation below it, smaller, wrapped the same way
+	line.below = {}
+	local small, text = size * 0.58, meant and meant[line.index] or ""
+	if text ~= "" and string.lower((string.gsub(text, "[%p%s]", ""))) ~= string.lower((string.gsub(line.text, "[%p%s]", ""))) then
+		local row = ""
+		-- languages without spaces are cut between letters
+		local bits = {}
+		for word in string.gmatch(text, "%S+%s*") do
+			if sr.text_width(word, small, true) <= room then
+				table.insert(bits, word)
+			else
+				for _, code in utf8.codes(word) do
+					table.insert(bits, utf8.char(code))
+				end
+			end
+		end
+		for _, word in bits do
+			if row ~= "" and sr.text_width(row .. (string.gsub(word, "%s+$", "")), small, true) > room then
+				table.insert(line.below, row)
+				row = ""
+			end
+			row ..= word
+		end
+		table.insert(line.below, row)
+	end
 	line.timed = parts[1] ~= nil and parts[1].start ~= nil
-	line.tall = #line.rows * size * 1.32 + size * 0.75
+	line.tall = (#line.rows * 1.32 + #line.below * 0.8 + 0.75) * size
 end
 
 local function now()
@@ -107,7 +133,8 @@ function on_lyrics()
 	state, lyrics = sr.lyrics()
 	flow = {}
 	local quiet_since = 0
-	for _, l in ipairs(lyrics or {}) do
+	for i, l in ipairs(lyrics or {}) do
+		l.index = i
 		if l.start - quiet_since > 4.5 then
 			table.insert(flow, { pause = true, start = quiet_since, stop = l.start })
 		end
@@ -115,6 +142,21 @@ function on_lyrics()
 		quiet_since = l.stop
 	end
 	shown, since = line_at(now()), -10
+	on_translation()
+end
+
+function on_translation()
+	local to = sr.setting("translate")
+	meaning, meant = sr.translation(if to == "off" then nil else to)
+	for _, l in flow do
+		l.size = nil -- lay out again
+	end
+end
+
+function on_setting(key)
+	if key == "translate" then
+		on_translation()
+	end
 end
 on_lyrics()
 
@@ -278,6 +320,15 @@ local function draw_lyrics(x, top, w, bottom, size, focus)
 				end
 			end
 		end
+		local ly = y + #line.rows * size * 1.32
+		for _, text in line.below do
+			local seen = math.clamp((ly - top + size * 0.6) / (size * 0.9), 0, 1) * math.clamp((bottom - ly - size * 0.7) / size, 0, 1)
+			if seen > 0 then
+				local shine = if i == at then far + (0.8 - far) * here else alpha * 0.85
+				sr.text(text, x, ly, { size = size * 0.58 * (if i == at then 1 else REST), bold = true, width = w, blur = if blur > 0 then blur * 0.7 else 0, color = string.format("#ffffff%02x", math.clamp(math.floor(shine * seen * 255), 0, 255)) })
+			end
+			ly += size * 0.8
+		end
 		spot(x, y, w, line.tall - size * 0.5, function()
 			sr.seek(math.max(0, line.start - sr.setting("offset") / 1000))
 		end)
@@ -393,6 +444,12 @@ local function full(song, w, h)
 	return wait
 end
 
+local WHY = {
+	searching = "Translating…",
+	nokey = "To translate, add your Gemini key in the SpiceRack window",
+	offline = "Gemini can't be reached, or its free limit is used up",
+}
+
 function on_frame()
 	spots = {}
 	local w, h, is_full = sr.size()
@@ -403,5 +460,11 @@ function on_frame()
 	else
 		sr.box(0, 0, w, h, "#1c1c20", round)
 	end
-	return (if is_full then full else panel)(sr.song(), w, h)
+	local wait = (if is_full then full else panel)(sr.song(), w, h)
+	if WHY[meaning] and state == "ready" and lyrics and not lyrics.instrumental then
+		local wide = math.min(w - 40, 520)
+		sr.box((w - wide) / 2, h - 44, wide, 30, "#000000a0", 15)
+		sr.text(WHY[meaning], (w - wide) / 2 + 10, h - 41, { size = 14, width = wide - 20, align = "center" })
+	end
+	return wait
 end

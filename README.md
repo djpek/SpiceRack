@@ -1,7 +1,7 @@
 # SpiceRack
 
 > **Early version.** The host, the pet, the lyrics and the extension maker work on one Linux Mint PC with Spotify.
-> Translation is not there yet.
+> Translation with your own Gemini key is new and has not run against the real service yet.
 
 Light extensions for any Linux music player that supports MPRIS, drawn next to the player and not inside it.
 It does not change the player and does not use its login.
