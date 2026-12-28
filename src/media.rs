@@ -129,6 +129,7 @@ impl Pictures {
             c.scale(w as f64 / src.width() as f64, h as f64 / src.height() as f64);
             c.set_source_surface(src, 0.0, 0.0)?;
             c.source().set_filter(Filter::Good);
+            c.source().set_extend(cairo::Extend::Pad); // no fade to nothing at the edges
             c.paint()?;
             drop(c);
             p.scaled.insert((frame, w, h), s);

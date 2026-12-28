@@ -254,10 +254,11 @@ pub fn cover(url: &str, cache: &Path) -> Result<Option<Cover>, String> {
         return Ok(None);
     };
     let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
-    let plain = img.resize_to_fill(160, 160, image::imageops::FilterType::Triangle).to_rgba8();
+    let side = img.width().min(img.height()).clamp(1, 640);
+    let plain = img.resize_to_fill(side, side, image::imageops::FilterType::Triangle).to_rgba8();
     // blurred small, the stretch to full size softens it further
     let blurred = image::imageops::blur(&img.resize_to_fill(48, 48, image::imageops::FilterType::Triangle).to_rgba8(), 5.0);
-    Ok(Some(Cover { plain: (plain.into_raw(), 160, 160), blurred: (blurred.into_raw(), 48, 48) }))
+    Ok(Some(Cover { plain: (plain.into_raw(), side as usize, side as usize), blurred: (blurred.into_raw(), 48, 48) }))
 }
 
 #[cfg(test)]

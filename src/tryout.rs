@@ -11,7 +11,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-const HELP: &str = "spicerack try FOLDER OUT.png [title=X artist=X length=200 at=30 cover=URL seconds=8 bpm=120 paused=true quiet=true] [set.KEY=VALUE]";
+const HELP: &str = "spicerack try FOLDER OUT.png [full=1920x1080 title=X artist=X length=200 at=30 cover=URL seconds=8 bpm=120 paused=true quiet=true] [set.KEY=VALUE]";
 
 pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let [dir, out, rest @ ..] = args else { return Err(HELP.into()) };
@@ -53,9 +53,16 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (w, h) = (m.window.width as i32, m.window.height as i32);
+    let full = opt.get("full").and_then(|f| f.split_once('x')).and_then(|(w, h)| Some((w.parse::<i32>().ok()?.clamp(100, 8000), h.parse::<i32>().ok()?.clamp(100, 8000))));
+    let (w, h) = full.unwrap_or((m.window.width as i32, m.window.height as i32));
+    if full.is_some() {
+        s.resize(w as f64, h as f64, true)?;
+    }
+    // big ones are saved one moment only
+    let count = if full.is_some() { 1 } else { 4 };
+    let wide = (w + 10) * count - 10;
     let mut canvas = Canvas::new(ImageSurface::create(Format::ARgb32, w, h)?);
-    let strip = ImageSurface::create(Format::ARgb32, w * 4 + 30, h)?;
+    let strip = ImageSurface::create(Format::ARgb32, wide, h)?;
     let paper = Context::new(&strip)?;
     paper.set_source_rgb(0.16, 0.17, 0.2);
     paper.paint()?;
@@ -63,7 +70,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let gap = 1.0 / if world.quiet { m.window.fps.min(5.0) } else { m.window.fps };
     let (mut t, mut frames, mut pixels, mut worst, mut shots) = (0.0, 0u32, 0i64, Duration::ZERO, 0);
     let mut total = Duration::ZERO;
-    while t < seconds {
+    while t < seconds && frames < 100_000 {
         world.position = start + if world.playing { t } else { 0.0 };
         world.beat = world.position * world.bpm / 60.0;
         s.set_world(world.clone());
@@ -79,7 +86,7 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         pixels += areas.iter().map(|a| a.2 as i64 * a.3 as i64).sum::<i64>();
         let due = next.filter(|_| world.playing).map_or(seconds, |n| t + n.max(gap));
         // what stays on show until the next frame is what a moment looks like
-        while shots < 4 && (due > seconds * (shots as f64 + 0.5) / 4.0 || due >= seconds) {
+        while shots < count && (due > seconds * (shots as f64 + 0.5) / count as f64 || due >= seconds) {
             paper.set_source_surface(&canvas.surface, (shots * (w + 10)) as f64, 0.0)?;
             paper.paint()?;
             shots += 1;
@@ -92,10 +99,10 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let stride = strip.stride() as usize;
     strip.with_data(|d| {
         for row in d.chunks_exact(stride) {
-            row[..(w * 4 + 30) as usize * 4].chunks_exact(4).for_each(|p| px.extend([p[2], p[1], p[0]]));
+            row[..wide as usize * 4].chunks_exact(4).for_each(|p| px.extend([p[2], p[1], p[0]]));
         }
     })?;
-    image::save_buffer(out, &px, (w * 4 + 30) as u32, h as u32, image::ExtendedColorType::Rgb8)?;
+    image::save_buffer(out, &px, wide as u32, h as u32, image::ExtendedColorType::Rgb8)?;
     println!(
         "{}: {:.2}% of one core, {:.1} frames a second, slowest frame {:.1} ms, {:.0}% of the area repainted per frame",
         m.name,

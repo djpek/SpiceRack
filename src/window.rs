@@ -19,7 +19,8 @@ x11rb::atom_manager! {
         UTF8_STRING, _MOTIF_WM_HINTS, _NET_WM_NAME, _NET_WM_PID, _NET_WM_DESKTOP, _NET_CURRENT_DESKTOP,
         _NET_CLIENT_LIST_STACKING, _NET_WM_STATE, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_BELOW,
         _NET_WM_STATE_SKIP_TASKBAR, _NET_WM_STATE_SKIP_PAGER, _NET_WM_STATE_STICKY,
-        _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_UTILITY, _NET_WM_USER_TIME,
+        _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_UTILITY, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_USER_TIME,
+        _NET_WM_STATE_FULLSCREEN, WM_PROTOCOLS, WM_DELETE_WINDOW,
     }
 }
 
@@ -101,9 +102,13 @@ impl Desktop {
         !front.any(|w| if player.is_some() { overlaps(w, area) } else { covers(w, area) })
     }
 
-    pub fn main_monitor(&self) -> Px {
+    /// The monitor this place is on, or the main one.
+    pub fn monitor(&self, of: Option<Px>) -> Px {
         let all = self.conn.randr_get_monitors(self.root, true).ok().and_then(|c| c.reply().ok()).map(|r| r.monitors).unwrap_or_default();
-        let m = all.iter().find(|m| m.primary).or(all.first());
+        let here = of.map(|p| (p.0 + p.2 / 2, p.1 + p.3 / 2)).and_then(|(x, y)| {
+            all.iter().find(|m| (m.x as i32..m.x as i32 + m.width as i32).contains(&x) && (m.y as i32..m.y as i32 + m.height as i32).contains(&y))
+        });
+        let m = here.or(all.iter().find(|m| m.primary)).or(all.first());
         m.map_or((0, 0, 1920, 1080), |m| (m.x as i32, m.y as i32, m.width as i32, m.height as i32))
     }
 }
@@ -164,6 +169,31 @@ impl Canvas {
     }
 }
 
+/// Keys an extension can use while it fills the screen.
+pub const KEYS: [(u32, &str); 5] = [(0x20, "space"), (0xff51, "left"), (0xff53, "right"), (0x66, "f"), (0x6c, "l")];
+const ESCAPE: u32 = 0xff1b;
+
+impl Desktop {
+    /// The name of a pressed key, "escape" or one of KEYS.
+    pub fn key(&self, code: u8) -> Option<&'static str> {
+        let r = self.conn.get_keyboard_mapping(code, 1).ok()?.reply().ok()?;
+        let sym = *r.keysyms.first()?;
+        if sym == ESCAPE { Some("escape") } else { KEYS.iter().find(|k| k.0 == sym).map(|k| k.1) }
+    }
+    pub fn wants_close(&self, e: &ClientMessageEvent) -> bool {
+        e.type_ == self.atoms.WM_PROTOCOLS && e.data.as_data32()[0] == self.atoms.WM_DELETE_WINDOW
+    }
+}
+
+pub enum Kind {
+    /// On the player's window. The window manager keeps it above that window and hides both together.
+    On(Window),
+    /// By itself, below other windows.
+    Free,
+    /// Fills a monitor and takes the keyboard.
+    Full,
+}
+
 pub struct Overlay {
     pub win: Window,
     gc: Gcontext,
@@ -176,34 +206,41 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    /// On the player's window when given one: the window manager then keeps it just above that
-    /// window, below whatever covers it, and hides both together.
-    pub fn new(d: &Desktop, title: &str, size: (i32, i32), player: Option<Window>, clicks: bool) -> Res<Overlay> {
+    pub fn new(d: &Desktop, title: &str, size: (i32, i32), kind: Kind, clicks: bool) -> Res<Overlay> {
         let c = &d.conn;
         let a = &d.atoms;
         let (w, h) = size;
         let win = c.generate_id()?;
-        let aux = CreateWindowAux::new().background_pixel(0).border_pixel(0).colormap(d.colors).event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS);
+        let aux = CreateWindowAux::new().background_pixel(0).border_pixel(0).colormap(d.colors).event_mask(EventMask::EXPOSURE | EventMask::BUTTON_PRESS | EventMask::KEY_PRESS);
         c.create_window(32, win, d.root, 0, 0, w as u16, h as u16, 0, WindowClass::INPUT_OUTPUT, d.visual, &aux)?;
         let gc = c.generate_id()?;
         c.create_gc(gc, win, &CreateGCAux::new().graphics_exposures(0))?;
         let set = PropMode::REPLACE;
         c.change_property8(set, win, a._NET_WM_NAME, a.UTF8_STRING, format!("SpiceRack {title}").as_bytes())?;
         c.change_property8(set, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"spicerack-overlay\0SpiceRack\0")?;
-        c.change_property32(set, win, a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, &[a._NET_WM_WINDOW_TYPE_UTILITY])?;
+        let full = matches!(kind, Kind::Full);
+        let sort = if full { a._NET_WM_WINDOW_TYPE_NORMAL } else { a._NET_WM_WINDOW_TYPE_UTILITY };
+        c.change_property32(set, win, a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, &[sort])?;
+        // without this, closing one window from outside would end the whole program
+        c.change_property32(set, win, a.WM_PROTOCOLS, AtomEnum::ATOM, &[a.WM_DELETE_WINDOW])?;
         c.change_property32(set, win, a._MOTIF_WM_HINTS, a._MOTIF_WM_HINTS, &[2, 0, 0, 0, 0])?; // no frame
-        c.change_property32(set, win, a._NET_WM_USER_TIME, AtomEnum::CARDINAL, &[0])?; // never takes the keyboard
+        if !full {
+            c.change_property32(set, win, a._NET_WM_USER_TIME, AtomEnum::CARDINAL, &[0])?; // never takes the keyboard
+        }
         let mut state = vec![a._NET_WM_STATE_SKIP_TASKBAR, a._NET_WM_STATE_SKIP_PAGER];
-        match player {
-            Some(p) => c.change_property32(set, win, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, &[p])?,
-            None => {
+        match kind {
+            Kind::On(p) => c.change_property32(set, win, AtomEnum::WM_TRANSIENT_FOR, AtomEnum::WINDOW, &[p])?,
+            Kind::Full => c.change_property32(set, win, a._NET_WM_STATE, AtomEnum::ATOM, &[a._NET_WM_STATE_FULLSCREEN])?,
+            Kind::Free => {
                 state.extend([a._NET_WM_STATE_BELOW, a._NET_WM_STATE_STICKY]);
                 c.change_property32(set, win, a._NET_WM_DESKTOP, AtomEnum::CARDINAL, &[u32::MAX])?
             }
         };
-        c.change_property32(set, win, a._NET_WM_STATE, AtomEnum::ATOM, &state)?;
-        WmHints { input: Some(false), ..WmHints::new() }.set(c, win)?;
-        if !clicks {
+        if !full {
+            c.change_property32(set, win, a._NET_WM_STATE, AtomEnum::ATOM, &state)?;
+        }
+        WmHints { input: Some(full), ..WmHints::new() }.set(c, win)?;
+        if !clicks && !full {
             c.shape_rectangles(shape::SO::SET, shape::SK::INPUT, ClipOrdering::UNSORTED, win, 0, 0, &[])?;
         }
 
@@ -311,6 +348,46 @@ fn draw(cr: &Context, it: &Item, scale: f64, pics: &mut Pictures) -> Result<(), 
         What::Box { radius } => {
             round(cr, it.at, *radius);
             cr.set_source_rgba(r, g, b, a);
+            cr.fill()?;
+        }
+        What::Icon(name) => {
+            // drawn on a 24 by 24 grid
+            cr.translate(x, y);
+            cr.scale(w / 24.0, h / 24.0);
+            cr.set_source_rgba(r, g, b, a);
+            cr.new_path();
+            let shape = |points: &[(f64, f64)]| {
+                points.iter().enumerate().for_each(|(i, p)| if i == 0 { cr.move_to(p.0, p.1) } else { cr.line_to(p.0, p.1) });
+                cr.close_path();
+            };
+            match *name {
+                "play" => shape(&[(7.0, 4.0), (20.0, 12.0), (7.0, 20.0)]),
+                "pause" => {
+                    cr.rectangle(6.0, 4.0, 4.0, 16.0);
+                    cr.rectangle(14.0, 4.0, 4.0, 16.0);
+                }
+                "next" => {
+                    shape(&[(5.0, 5.0), (15.5, 12.0), (5.0, 19.0)]);
+                    cr.rectangle(16.5, 5.0, 2.5, 14.0);
+                }
+                "previous" => {
+                    shape(&[(19.0, 5.0), (8.5, 12.0), (19.0, 19.0)]);
+                    cr.rectangle(5.0, 5.0, 2.5, 14.0);
+                }
+                _ => {
+                    let lines: &[[(f64, f64); 3]] = if *name == "expand" {
+                        &[[(4.0, 9.0), (4.0, 4.0), (9.0, 4.0)], [(15.0, 4.0), (20.0, 4.0), (20.0, 9.0)], [(20.0, 15.0), (20.0, 20.0), (15.0, 20.0)], [(9.0, 20.0), (4.0, 20.0), (4.0, 15.0)]]
+                    } else {
+                        &[[(5.0, 5.0), (12.0, 12.0), (19.0, 19.0)], [(19.0, 5.0), (12.0, 12.0), (5.0, 19.0)]]
+                    };
+                    for l in lines {
+                        cr.move_to(l[0].0, l[0].1);
+                        l[1..].iter().for_each(|p| cr.line_to(p.0, p.1));
+                    }
+                    cr.set_line_width(2.2);
+                    cr.stroke()?;
+                }
+            }
             cr.fill()?;
         }
         What::Text { text, size, bold, align, fill, fill_color } => {

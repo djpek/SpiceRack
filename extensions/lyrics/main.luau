@@ -1,17 +1,27 @@
--- Karaoke lyrics over the blurred cover.
+-- Karaoke lyrics over the blurred cover, as a panel on the player or filling the screen.
 local PAD = 26
-local SUNG, NEXT, PAST, DIM = "#ffffff", "#ffffff70", "#ffffff48", "#ffffffb0"
+local WHITE, DIM = "#ffffff", "#ffffffb0"
 local GLIDE = 0.35 -- seconds a line takes to move up
 
 local state, lyrics = "off", nil
 local shown, from, since = 0, 0, -10 -- current line, where the glide began, when
+local spots = {} -- what can be clicked in the last drawing
 
--- Splits one line into rows that fit. Done once per line, when it first comes into view.
-local function layout(line)
-	if line.rows then
+local function spot(x, y, w, h, act)
+	table.insert(spots, { x = x, y = y, w = w, h = h, act = act })
+end
+
+local function open_or_close()
+	local _, _, is_full = sr.size()
+	sr.full_screen(not is_full, sr.setting("screen") == "the main screen")
+end
+
+-- Splits one line into rows that fit. Done once per line and size, when it first comes into view.
+local function layout(line, size, room)
+	if line.size == size and line.room == room then
 		return
 	end
-	local size, room = sr.setting("size"), sr.width - 2 * PAD
+	line.size, line.room = size, room
 	local words = line.words
 	if #words < 2 then
 		words = {}
@@ -25,12 +35,12 @@ local function layout(line)
 		if sr.text_width(w.text, size, true) <= room then
 			table.insert(parts, w)
 		else
-			local letters, n = {}, utf8.len(w.text) or 1
+			local letters = {}
 			for _, code in utf8.codes(w.text) do
 				table.insert(letters, utf8.char(code))
 			end
 			for i, l in letters do
-				local a, b = w.start, w.stop
+				local a, b, n = w.start, w.stop, #letters
 				table.insert(parts, { text = l, start = a and a + (b - a) * (i - 1) / n, stop = a and a + (b - a) * i / n })
 			end
 		end
@@ -73,52 +83,39 @@ function on_lyrics()
 end
 on_lyrics()
 
-function on_setting(key)
-	if key == "size" and lyrics then
-		for _, l in ipairs(lyrics) do
-			l.rows = nil
-		end
-	end
-end
-
 function on_seek()
 	since = -10
 end
+on_resize = on_seek
 
-local function note(text)
-	sr.text(text, PAD, sr.height * 0.42, { size = 20, width = sr.width - 2 * PAD, align = "center", color = DIM })
+function on_click(x, y)
+	for i = #spots, 1, -1 do
+		local s = spots[i]
+		if x >= s.x and x <= s.x + s.w and y >= s.y and y <= s.y + s.h then
+			s.act(x - s.x)
+			return
+		end
+	end
 end
 
-function on_frame()
-	local w, h = sr.width, sr.height
-	local back = sr.cover(true)
-	if back then
-		sr.picture(back, 0, 0, w, h, { radius = 10 })
-		sr.box(0, 0, w, h, "#00000078", 10)
-	else
-		sr.box(0, 0, w, h, "#1c1c20", 10)
-	end
-
-	local top = 20
+function on_key(key)
 	local song = sr.song()
-	if sr.setting("header") and song then
-		local cover = sr.cover()
-		local x = PAD
-		if cover then
-			sr.picture(cover, PAD, 22, 64, 64, { radius = 6 })
-			x += 80
-		end
-		sr.text(song.title, x, 26, { size = 20, bold = true, width = w - x - PAD })
-		sr.text(song.artist, x, 54, { size = 15, width = w - x - PAD, color = DIM })
-		top = 108
+	if key == "f" then
+		open_or_close()
+	elseif key == "space" then
+		sr.play_pause()
+	elseif song and key == "left" then
+		sr.seek(math.max(0, sr.position() - 5))
+	elseif song and key == "right" then
+		sr.seek(math.min(song.length, sr.position() + 5))
 	end
+end
 
-	if state ~= "ready" or not lyrics then
-		note(({ searching = "Looking for lyrics…", none = "No lyrics found for this song", offline = "LRCLIB can't be reached" })[state] or "")
-		return nil
-	end
-	if lyrics.instrumental then
-		note("Instrumental")
+-- The words in the area x, top, w, bottom. Gives the seconds until they change, or nothing.
+local function draw_lyrics(x, top, w, bottom, size, focus)
+	if state ~= "ready" or not lyrics or lyrics.instrumental then
+		local text = ({ searching = "Looking for lyrics…", ready = "Instrumental", none = "No lyrics found for this song", offline = "LRCLIB can't be reached" })[state]
+		sr.text(text or "", x, top + (bottom - top) * 0.42, { size = size * 0.7, width = w, align = "center", color = DIM })
 		return nil
 	end
 
@@ -129,14 +126,11 @@ function on_frame()
 		from, since = shown, if at > shown and at - shown <= 2 and shown > 0 then t else -10
 		shown = at
 	end
-
-	local size = sr.setting("size")
-	local focus = top + (h - top) * 0.3
 	local moving = sr.playing() and not sr.quiet() and t - since < GLIDE and t >= since
 	local shift = 0
 	if moving then
 		for i = from, at - 1 do
-			layout(lyrics[i])
+			layout(lyrics[i], size, w)
 			shift += lyrics[i].tall
 		end
 		shift *= (1 - (t - since) / GLIDE) ^ 3
@@ -145,39 +139,44 @@ function on_frame()
 	local busy = false
 	local function draw(i, y)
 		local line = lyrics[i]
+		-- further away is fainter
+		local far = string.format("#ffffff%02x", math.max(28, (if i < at then 90 else 125) * 0.84 ^ (math.abs(i - at) - 1)))
 		for r, row in line.rows do
 			local ry = y + (r - 1) * size * 1.32
-			if ry >= top and ry + size * 1.5 <= h - 6 then
+			if ry >= top and ry + size * 1.5 <= bottom then
 				for _, p in row do
-					local color, fill = if i < at then PAST else NEXT, nil
+					local color, fill = far, nil
 					if i == at then
 						if not line.timed or t >= p.stop then
-							color = SUNG
+							color = WHITE
 						elseif t > p.start then
 							fill = math.floor((t - p.start) / math.max(p.stop - p.start, 0.01) * p.wide) / p.wide
 							busy = true
 						end
 					end
-					sr.text(p.text, PAD + p.x, ry, { size = size, bold = true, width = p.wide + size, color = color, fill = fill, fill_color = SUNG })
+					sr.text(p.text, x + p.x, ry, { size = size, bold = true, width = p.wide + size, color = color, fill = fill, fill_color = WHITE })
 				end
 			end
 		end
+		spot(x, y, w, line.tall - size * 0.5, function()
+			sr.seek(math.max(0, line.start - sr.setting("offset") / 1000))
+		end)
 	end
 
 	-- outward from the current line, so only what is on show gets laid out
 	local y, i = focus + shift, math.max(at, 1)
-	while i <= #lyrics and y < h do
-		layout(lyrics[i])
+	while i <= #lyrics and y < bottom do
+		layout(lyrics[i], size, w)
 		draw(i, y)
 		y += lyrics[i].tall
 		i += 1
 	end
-	if i > #lyrics and y + 30 < h then
-		sr.text("Lyrics from " .. lyrics.source, PAD, y + 8, { size = 13, width = w - 2 * PAD, color = DIM })
+	if i > #lyrics and y + size < bottom then
+		sr.text("Lyrics from " .. lyrics.source, x, y + 8, { size = math.max(13, size * 0.4), width = w, color = DIM })
 	end
 	y, i = focus + shift, at - 1
 	while i >= 1 and y > top do
-		layout(lyrics[i])
+		layout(lyrics[i], size, w)
 		y -= lyrics[i].tall
 		draw(i, y)
 		i -= 1
@@ -198,4 +197,91 @@ function on_frame()
 		end
 	end
 	return if due < math.huge then due - t else nil
+end
+
+local function clock(s)
+	return string.format("%d:%02d", s // 60, math.floor(s) % 60)
+end
+
+local function button(name, x, y, size, act)
+	sr.icon(name, x, y, size, WHITE)
+	spot(x - size * 0.3, y - size * 0.3, size * 1.6, size * 1.6, act)
+end
+
+local function panel(song, w, h)
+	local top = 20
+	if sr.setting("header") and song then
+		local cover, x = sr.cover(), PAD
+		if cover then
+			sr.picture(cover, PAD, 22, 64, 64, { radius = 6 })
+			x += 80
+		end
+		sr.text(song.title, x, 26, { size = 20, bold = true, width = w - x - PAD - 34 })
+		sr.text(song.artist, x, 54, { size = 15, width = w - x - PAD - 34, color = DIM })
+		top = 108
+	end
+	local wait = draw_lyrics(PAD, top, w - 2 * PAD, h - 6, sr.setting("size"), top + (h - top) * 0.3)
+	button("expand", w - PAD - 20, 32, 20, open_or_close)
+	return wait
+end
+
+local function full(song, w, h)
+	local u = h / 1080
+	local side = math.floor(math.min(w * 0.28, h * 0.5))
+	local words = state == "searching" or (lyrics ~= nil and not lyrics.instrumental)
+	local x = math.floor(if words then w * 0.07 else (w - side) / 2)
+	local y = math.floor((h - side - 250 * u) / 2)
+
+	local cover = sr.cover()
+	if cover then
+		sr.picture(cover, x, y, side, side, { radius = 14 * u })
+	else
+		sr.box(x, y, side, side, "#ffffff18", 14 * u)
+	end
+	y += side + 26 * u
+	local wait = nil
+	if song then
+		sr.text(song.title, x, y, { size = 36 * u, bold = true, width = side })
+		sr.text(song.artist, x, y + 52 * u, { size = 24 * u, width = side, color = DIM })
+		y += 112 * u
+
+		local at, thick = math.min(sr.position(), song.length), 6 * u
+		sr.box(x, y, side, thick, "#ffffff40", thick / 2)
+		sr.box(x, y, math.max(thick, math.floor(side * at / math.max(song.length, 1))), thick, WHITE, thick / 2)
+		spot(x, y - 12 * u, side, 30 * u, function(dx)
+			sr.seek(song.length * dx / side)
+		end)
+		sr.text(clock(at), x, y + 14 * u, { size = 17 * u, width = side / 2, color = DIM })
+		sr.text(clock(song.length), x + side / 2, y + 14 * u, { size = 17 * u, width = side / 2, align = "right", color = DIM })
+		wait = 1 - at % 1 + 0.01
+
+		local b, mid = 44 * u, x + side / 2
+		y += 50 * u
+		button("previous", mid - b * 2.4, y + b * 0.1, b * 0.8, sr.previous)
+		button(if sr.playing() then "pause" else "play", mid - b / 2, y, b, sr.play_pause)
+		button("next", mid + b * 1.6, y + b * 0.1, b * 0.8, sr.next)
+	end
+	if words then
+		local lx = x + side + w * 0.06
+		local due = draw_lyrics(lx, 0, w - lx - w * 0.05, h, h * 0.05, h * 0.36)
+		wait = if due and wait then math.min(due, wait) else due or wait
+	elseif state ~= "off" then
+		sr.text(if lyrics then "Instrumental" elseif state == "offline" then "LRCLIB can't be reached" else "No lyrics found for this song", 0, h - 70 * u, { size = 20 * u, width = w, align = "center", color = DIM })
+	end
+	button("close", w - 60 * u, 32 * u, 26 * u, open_or_close)
+	return wait
+end
+
+function on_frame()
+	spots = {}
+	local w, h, is_full = sr.size()
+	local round = if is_full then 0 else 10
+	local back = sr.cover(true)
+	if back then
+		sr.picture(back, 0, 0, w, h, { radius = round })
+		sr.box(0, 0, w, h, if is_full then "#00000090" else "#00000078", round)
+	else
+		sr.box(0, 0, w, h, "#1c1c20", round)
+	end
+	return (if is_full then full else panel)(sr.song(), w, h)
 end

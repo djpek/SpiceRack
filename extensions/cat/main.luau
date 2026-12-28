@@ -28,9 +28,10 @@ function on_frame()
 	local at = beat.count + sr.setting("early") / 1000 * beat.bpm / 60
 	local step = math.floor(at / beats * frames)
 
-	local scale = math.min(sr.width / w, sr.height / h)
+	local width, height = sr.size()
+	local scale = math.min(width / w, height / h)
 	w, h = w * scale, h * scale
-	sr.picture(pet, (sr.width - w) / 2, sr.height - h, w, h, { frame = step % frames })
+	sr.picture(pet, (width - w) / 2, height - h, w, h, { frame = step % frames })
 
 	-- come back exactly when the next picture is due
 	return ((step + 1) * beats / frames - at) * 60 / beat.bpm

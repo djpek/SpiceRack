@@ -43,6 +43,9 @@ pub struct WindowSpec {
     pub fps: f64,
     #[serde(default)]
     pub clicks: bool,
+    /// May fill the screen when its script asks.
+    #[serde(default)]
+    pub full: bool,
     #[serde(default = "corner")]
     pub anchor: String,
     #[serde(default)]
@@ -124,7 +127,9 @@ pub enum What {
     /// `fill` is how much of it, from the left, has the second color.
     Text { text: String, size: f64, bold: bool, align: u8, fill: f64, fill_color: [f64; 4] },
     Picture { id: usize, frame: usize, version: u32, radius: f64 },
+    Icon(&'static str),
 }
+const ICONS: [&str; 6] = ["play", "pause", "next", "previous", "expand", "close"];
 #[derive(Clone, PartialEq, Debug)]
 pub struct Item {
     pub at: Rect,
@@ -180,6 +185,8 @@ struct Inner {
     pictures: RefCell<Pictures>,
     deadline: Cell<Duration>,
     spare: Cell<Duration>,
+    /// Width, height, and whether that is a whole screen.
+    size: Cell<(f64, f64, bool)>,
     /// The cover already handed to the pictures, by address, with its places.
     cover: Cell<(usize, usize, usize)>,
     ruler: pango::Layout,
@@ -190,6 +197,8 @@ struct Inner {
 pub enum Ask {
     Press(&'static str),
     Seek(f64),
+    /// Fill a screen: the main one, or the one the player is on.
+    Full { on: bool, main: bool },
 }
 
 pub struct Script {
@@ -240,6 +249,7 @@ impl Script {
             pictures: RefCell::new(Pictures::new(dir.to_path_buf(), cache)),
             deadline: Cell::new(Duration::ZERO),
             spare: Cell::new(SAVED_LIMIT),
+            size: Default::default(),
             cover: Default::default(),
             ruler: pango::Layout::new(&pangocairo::prelude::FontMapExt::create_context(&pangocairo::FontMap::default())),
         });
@@ -259,9 +269,9 @@ impl Script {
                 sr.set($name, lua.create_function(move |$lua, $a: $t| $body)?)?;
             }};
         }
-        let size = (m.window.width as f64, m.window.height as f64);
-        sr.set("width", size.0)?;
-        sr.set("height", size.1)?;
+        // a function, because Luau reads plain values of sr only once, at the start
+        i.size.set((m.window.width as f64, m.window.height as f64, false));
+        add!("size", |_l, w, (): ()| Ok(w.size.get()));
 
         add!("song", |lua, w, (): ()| {
             let w = w.world.borrow();
@@ -349,6 +359,18 @@ impl Script {
             let w = i.clone();
             sr.set(name, lua.create_function(move |_, ()| Ok(w.asks.borrow_mut().push(Ask::Press(button))))?)?;
         }
+        let full = m.window.full;
+        add!("full_screen", |_l, w, (on, main): (bool, Option<bool>)| {
+            if !full {
+                return Err(mlua::Error::runtime("sr.full_screen needs full = true under [window]"));
+            }
+            w.asks.borrow_mut().push(Ask::Full { on, main: main == Some(true) });
+            Ok(())
+        });
+        add!("icon", |_l, w, (name, x, y, size, c): (String, f64, f64, f64, Option<String>)| {
+            let name = ICONS.iter().find(|i| **i == name).ok_or_else(|| mlua::Error::runtime(format!("there is no icon called {name}")))?;
+            push(&w, Item { at: Rect { x, y, w: size, h: size }, color: color(c)?, what: What::Icon(name) })
+        });
         add!("seek", |_l, w, to: f64| {
             if to.is_finite() {
                 w.asks.borrow_mut().push(Ask::Seek(to));
@@ -457,6 +479,11 @@ impl Script {
     pub fn set_world(&self, w: World) {
         *self.inner.world.borrow_mut() = w;
     }
+    /// The drawing area changed, by going full screen or back.
+    pub fn resize(&self, w: f64, h: f64, full: bool) -> Result<(), String> {
+        self.inner.size.set((w, h, full));
+        self.event("on_resize", ())
+    }
     pub fn set_settings(&self, s: Map<String, Json>) {
         *self.inner.settings.borrow_mut() = s;
     }
@@ -510,6 +537,14 @@ mod tests {
         let s = run("function on_frame() sr.box(1, 2, 3, 4, '#ff0000') return 0.5 end").unwrap();
         let (items, next) = s.frame().unwrap();
         assert_eq!((items.len(), items[0].color, next), (1, [1.0, 0.0, 0.0, 1.0], Some(0.5)));
+    }
+
+    #[test]
+    fn a_script_sees_its_new_size() {
+        let s = run("function on_frame() local w, h, full = sr.size() sr.box(0, 0, w, if full then h else 1) end").unwrap();
+        assert_eq!(s.frame().unwrap().0[0].at.h, 1.0);
+        s.resize(1920.0, 1080.0, true).unwrap();
+        assert_eq!(s.frame().unwrap().0[0].at, Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 });
     }
 
     #[test]

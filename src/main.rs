@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use window::{Desktop, Overlay};
+use window::{Desktop, Kind, Overlay};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::Window;
 use x11rb::protocol::Event;
@@ -58,6 +58,9 @@ struct Extension {
     script: Option<Script>,
     overlay: Option<Overlay>,
     parent: Option<Window>,
+    /// Set while it fills a screen: whether that is the main one.
+    full: Option<bool>,
+    was_full: bool,
     /// Why it was switched off, if it was.
     error: Option<String>,
     next: Option<Instant>,
@@ -139,7 +142,7 @@ impl Host {
                 None => {
                     let id = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
                     let manifest = Manifest::read(&dir);
-                    self.exts.push(Extension { id, dir, manifest, stamp, script: None, overlay: None, parent: None, error: None, next: None, last: None, in_sight: false, spent: Duration::ZERO, frames: 0, cost: (0.0, 0) });
+                    self.exts.push(Extension { id, dir, manifest, stamp, script: None, overlay: None, parent: None, full: None, was_full: false, error: None, next: None, last: None, in_sight: false, spent: Duration::ZERO, frames: 0, cost: (0.0, 0) });
                 }
             }
         }
@@ -177,9 +180,13 @@ impl Host {
     fn place(&mut self, i: usize, m: &Manifest, set: &Map<String, Json>) -> Res<()> {
         let num = |k: &str| set[k].as_f64().unwrap_or(0.0);
         let stick = set["_stick"] == true;
-        let own: Vec<Window> = self.exts.iter().filter_map(|e| e.overlay.as_ref().map(|o| o.win)).collect();
+        // one that fills the screen hides the others like any window would
+        let own: Vec<Window> = self.exts.iter().filter(|e| !e.was_full).filter_map(|e| e.overlay.as_ref().map(|o| o.win)).collect();
         let e = &mut self.exts[i];
-        let home = if stick { self.window.and_then(|w| self.desk.place(w)) } else { Some(self.desk.main_monitor()) };
+        let full = e.full;
+        let home = if let Some(main) = full {
+            Some(self.desk.monitor(self.window.filter(|_| !main).and_then(|w| self.desk.place(w))))
+        } else if stick { self.window.and_then(|w| self.desk.place(w)) } else { Some(self.desk.monitor(None)) };
         let Some(home) = home else {
             // nothing to stick to
             if let Some(o) = e.overlay.take() {
@@ -189,22 +196,30 @@ impl Host {
             return Ok(());
         };
         let scale = num("_scale").clamp(0.25, 4.0);
-        let size = ((m.window.width as f64 * scale).round() as i32, (m.window.height as f64 * scale).round() as i32);
-        let parent = if stick { self.window } else { None };
-        if e.overlay.as_ref().is_some_and(|o| o.size != size) || e.parent != parent {
+        let size = if full.is_some() { (home.2, home.3) } else { ((m.window.width as f64 * scale).round() as i32, (m.window.height as f64 * scale).round() as i32) };
+        let parent = if stick && full.is_none() { self.window } else { None };
+        if e.overlay.as_ref().is_some_and(|o| o.size != size) || e.parent != parent || e.was_full != full.is_some() {
             if let Some(o) = e.overlay.take() {
                 o.close(&self.desk);
             }
         }
         if e.overlay.is_none() {
-            e.overlay = Some(Overlay::new(&self.desk, &m.name, size, parent, m.window.clicks)?);
+            e.overlay = Some(Overlay::new(&self.desk, &m.name, size, if full.is_some() { Kind::Full } else { parent.map_or(Kind::Free, Kind::On) }, m.window.clicks)?);
             e.parent = parent;
+            if e.was_full != full.is_some() {
+                e.was_full = full.is_some();
+                let (w, h) = if e.was_full { (size.0 as f64, size.1 as f64) } else { (m.window.width as f64, m.window.height as f64) };
+                if let Some(s) = &e.script {
+                    s.resize(w, h, e.was_full)?;
+                }
+            }
+            e.next = Some(Instant::now());
         }
         let o = e.overlay.as_mut().unwrap();
         let anchor = set["_anchor"].as_str().unwrap_or("");
         let x = if anchor.ends_with("left") { home.0 } else if anchor.ends_with("right") { home.0 + home.2 - size.0 } else { home.0 + (home.2 - size.0) / 2 };
         let y = if anchor.starts_with("top") { home.1 } else if anchor.starts_with("bottom") { home.1 + home.3 - size.1 } else { home.1 + (home.3 - size.1) / 2 };
-        let at = (x + num("_x") as i32, y + num("_y") as i32);
+        let at = if full.is_some() { (home.0, home.1) } else { (x + num("_x") as i32, y + num("_y") as i32) };
         o.move_to(&self.desk, at)?;
         let sight = self.desk.sight(parent, o.win, &own, (at.0, at.1, size.0, size.1));
         // a free-standing one stays below other windows by itself and only stops drawing
@@ -286,7 +301,7 @@ impl Host {
                 continue;
             }
             let set = self.settings(e);
-            let scale = set["_scale"].as_f64().unwrap_or(1.0).clamp(0.25, 4.0);
+            let scale = if e.was_full { 1.0 } else { set["_scale"].as_f64().unwrap_or(1.0).clamp(0.25, 4.0) };
             let world = World { quiet: world.quiet && set["_smooth"] != true, ..world.clone() };
             let e = &mut self.exts[i];
             let (Some(s), Some(o), Ok(m)) = (&e.script, &mut e.overlay, &e.manifest) else { continue };
@@ -313,8 +328,9 @@ impl Host {
         }
     }
 
-    /// Carries out what scripts asked for and stores what they saved.
-    fn serve(&mut self) {
+    /// Carries out what scripts asked for and stores what they saved. True when a window has to change.
+    fn serve(&mut self) -> bool {
+        let mut changed = false;
         for i in 0..self.exts.len() {
             let e = &mut self.exts[i];
             let Some(s) = &e.script else { continue };
@@ -335,14 +351,31 @@ impl Host {
                 self.config["extensions"][id]["saved"] = Json::Object(v);
                 self.config_dirty = true;
             }
-            if let Some(p) = &self.player {
-                for a in asks.into_iter().take(3) {
-                    match a {
-                        Ask::Press(b) => mpris::press(&self.bus, p, b),
-                        Ask::Seek(to) => mpris::seek(&self.bus, p, to),
+            for a in asks.into_iter().take(3) {
+                match (a, &self.player) {
+                    (Ask::Press(b), Some(p)) => mpris::press(&self.bus, p, b),
+                    (Ask::Seek(to), Some(p)) => mpris::seek(&self.bus, p, to),
+                    (Ask::Full { on, main }, _) => {
+                        self.exts[i].full = on.then_some(main);
+                        changed = true;
                     }
+                    _ => {}
                 }
             }
+        }
+        changed
+    }
+
+    /// A click or key for a script.
+    fn poke(&mut self, i: usize, event: &str, args: impl mlua::IntoLuaMulti) {
+        let world = self.world(Instant::now());
+        let e = &mut self.exts[i];
+        if let Some(s) = &e.script {
+            s.set_world(world);
+            if let Err(why) = s.event(event, args) {
+                return fail(&self.desk, e, why);
+            }
+            e.next = Some(Instant::now());
         }
     }
 
@@ -461,6 +494,7 @@ fn stop(d: &Desktop, e: &mut Extension) {
     e.next = None;
     e.in_sight = false;
     e.cost = (0.0, 0);
+    (e.full, e.was_full) = (None, false);
     if let Some(o) = e.overlay.take() {
         o.close(d);
     }
@@ -688,15 +722,25 @@ fn run() -> Res<()> {
                 }
                 Event::ButtonPress(b) if b.detail == 1 => {
                     let Some(i) = h.exts.iter().position(|x| x.overlay.as_ref().is_some_and(|o| o.win == b.event)) else { continue };
-                    let scale = h.settings(&h.exts[i])["_scale"].as_f64().unwrap_or(1.0);
-                    let world = h.world(Instant::now());
-                    let e = &mut h.exts[i];
-                    if let Some(s) = &e.script {
-                        s.set_world(world);
-                        if let Err(why) = s.event("on_click", (b.event_x as f64 / scale, b.event_y as f64 / scale)) {
-                            fail(&h.desk, e, why);
+                    let scale = if h.exts[i].was_full { 1.0 } else { h.settings(&h.exts[i])["_scale"].as_f64().unwrap_or(1.0) };
+                    h.poke(i, "on_click", (b.event_x as f64 / scale, b.event_y as f64 / scale));
+                }
+                Event::KeyPress(k) => {
+                    let Some(i) = h.exts.iter().position(|x| x.was_full && x.overlay.as_ref().is_some_and(|o| o.win == k.event)) else { continue };
+                    match h.desk.key(k.detail) {
+                        // always gets out, whatever the script does
+                        Some("escape") => {
+                            h.exts[i].full = None;
+                            look = true;
                         }
-                        e.next = Some(Instant::now());
+                        Some(name) => h.poke(i, "on_key", name),
+                        None => {}
+                    }
+                }
+                Event::ClientMessage(m) if h.desk.wants_close(&m) => {
+                    if let Some(e) = h.exts.iter_mut().find(|x| x.overlay.as_ref().is_some_and(|o| o.win == m.window)) {
+                        e.full = None;
+                        look = true;
                     }
                 }
                 Event::ConfigureNotify(c) if Some(c.window) == h.window => look = true,
@@ -772,12 +816,14 @@ fn run() -> Res<()> {
 
         // 5. drawing
         h.draw();
-        h.serve();
+        look |= h.serve();
         h.desk.conn.flush()?;
 
         // 6. sleep until something happens
         let busy = h.tap.connecting() || h.lyrics.waiting() || h.cover.waiting() || h.exts.iter().any(|e| e.script.as_ref().is_some_and(|s| s.pictures().waiting()));
-        let mut until = if busy { tick.min(now + Duration::from_millis(100)) } else { tick };
+        let mut until = if look {
+            now
+        } else if busy { tick.min(now + Duration::from_millis(100)) } else { tick };
         until = h.exts.iter().filter(|e| e.in_sight).filter_map(|e| e.next).chain(recheck).fold(until, Instant::min);
         let ms = until.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32;
         let fd = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };

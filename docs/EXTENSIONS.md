@@ -17,6 +17,7 @@ permissions = ["sound"]         # optional, the person has to say yes: sound, ly
 width = 180                     # 16 to 2000
 height = 180
 fps = 30                        # the most it may draw, 30 is the limit
+full = false                    # true: may fill the screen with sr.full_screen
 clicks = false                  # true: gets clicks. false: clicks go through to the player
 anchor = "bottom-right"         # top-left, top, top-right, center, bottom-left, bottom, bottom-right
 x = 0
@@ -40,12 +41,14 @@ Every extension also gets spot, size and "stick to the player" settings from Spi
 for the next event. SpiceRack compares the drawing with the last one and repaints only what differs.
 Nothing is called for drawing while the music is paused or the window is out of sight.
 
-Optional events: `on_song()`, `on_play()`, `on_seek()`, `on_quiet()`, `on_lyrics()`, `on_cover()`, `on_setting(key)`, `on_click(x, y)`.
+Optional events: `on_song()`, `on_play()`, `on_seek()`, `on_quiet()`, `on_lyrics()`, `on_cover()`, `on_setting(key)`, `on_click(x, y)`, `on_resize()`,
+`on_key(key)` (space, left, right, f, l, only while filling the screen).
 A frame is drawn after each.
 
 | Function | What it does |
 |---|---|
-| `sr.width`, `sr.height` | size of the drawing area |
+| `sr.size()` | width and height of the drawing area, and whether it fills a screen |
+| `sr.full_screen(on, main)` | fill the screen the player is on, or the main one. Needs `full = true`. Escape always closes it |
 | `sr.song()` | `{id, title, artist, album, length}`, or nil without a player |
 | `sr.playing()`, `sr.position()` | true/false, seconds |
 | `sr.play_pause()`, `sr.next()`, `sr.previous()`, `sr.seek(seconds)` | control the player |
@@ -53,6 +56,7 @@ A frame is drawn after each.
 | `sr.lyrics()` | state (`searching`, `ready`, `none`, `offline`), then a list of lines `{text, start, stop, words}` with `source` and `instrumental`. `words` is a list of `{text, start, stop}`, empty when only lines have times. Needs `lyrics` |
 | `sr.cover(blurred)` | the song's cover as a picture, or nil until it is there. Needs `cover` |
 | `sr.quiet()` | true while Blender or a game runs: 5 frames a second, leave out effects. A person can switch this off per extension |
+| `sr.icon(name, x, y, size, color)` | play, pause, next, previous, expand or close |
 | `sr.box(x, y, w, h, color, radius)` | filled box. Colors are `#rrggbb` or `#rrggbbaa` |
 | `sr.text(text, x, y, {size, width, color, bold, align, fill, fill_color})` | one line, cut with "…" at `width`. `fill` from 0 to 1 colors that much of it, for karaoke |
 | `sr.text_width(text, size, bold)` | how wide a text will be |
@@ -71,4 +75,4 @@ There is no access to the internet, files or programs beyond the permissions abo
 ## Trying it out
 
 `spicerack try extensions/cat out.png title="Song" artist="Artist" length=200 at=30 seconds=8` runs an extension against a
-pretend player without a screen, prints its cost and saves four moments side by side. `set.KEY=VALUE` changes a setting.
+pretend player without a screen, prints its cost and saves four moments side by side. `full=1920x1080` tries the full-screen view. `set.KEY=VALUE` changes a setting.

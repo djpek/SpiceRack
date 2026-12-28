@@ -1,7 +1,7 @@
 name = "Lyrics"
 author = "Dj vrYT"
 license = "Apache-2.0"
-description = "Karaoke lyrics over the blurred cover."
+description = "Karaoke lyrics over the blurred cover, on the player or filling the screen."
 api = 1
 permissions = ["lyrics", "cover"]
 
@@ -12,6 +12,8 @@ fps = 30
 anchor = "bottom-right"
 x = -9
 y = -96
+clicks = true
+full = true
 
 [[setting]]
 key = "size"
@@ -36,3 +38,10 @@ key = "header"
 label = "Show the song and its cover on top"
 kind = "toggle"
 default = true
+
+[[setting]]
+key = "screen"
+label = "Full screen opens on"
+kind = "choice"
+default = "the player's screen"
+options = ["the player's screen", "the main screen"]
